@@ -28,6 +28,7 @@ import re
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -35,10 +36,10 @@ import threading
 import time
 from collections import deque
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from statistics import median
 
-VERSION = "6.0"
+VERSION = "6.1"
 CONVERTED = "_h265 new"
 ORIGINALS = "_h265 old"
 # Names used by version 5. A folder that already has them keeps them.
@@ -69,7 +70,11 @@ TIMING_MAX = 0.03
 # The difference between old and new sound has to be this much quieter than the
 # sound itself (dB), unless it is below SOUND_FLOOR and so inaudible.
 SOUND_MARGIN = 6
+SUBWOOFER_MARGIN = 2
 SOUND_FLOOR = -50
+SOUND_MASKED = 36
+# The treble of old and new may differ by this much in loudness (dB).
+TREBLE_MARGIN = 12
 
 SAMPLE_SECONDS = 8
 SPACE_RESERVE = 1 << 30
@@ -131,6 +136,30 @@ def human_time(seconds: float) -> str:
     return f"{m} min" if m < 60 else f"{m // 60} h {m % 60} min"
 
 
+def printable(text: str) -> str:
+    """For the terminal and the log: a file name must not be able to move the cursor, start a
+    new line or turn the text around."""
+    return re.sub("[\0-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]", "?", text)
+
+
+def open_own(path: Path, mode: str):
+    """Open one of h265er's own files for writing. Never through a link: a folder from someone
+    else could hold one that points at a file of yours."""
+    flags = os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+    try:
+        fd = os.open(path, flags | (os.O_APPEND if "a" in mode else 0), 0o644)
+    except OSError as e:
+        if e.errno in (errno.ELOOP, errno.ENXIO, errno.EISDIR):
+            raise Problem(f"'{path}' isn't a normal file. Nothing was changed.")
+        raise
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise Problem(f"'{path}' isn't a normal file. Nothing was changed.")
+    if "w" in mode:
+        os.ftruncate(fd, 0)
+    return open(fd, mode, encoding=None if "b" in mode else "utf-8")
+
+
 def fsync_path(path: Path) -> None:
     fd = os.open(path, os.O_RDONLY)
     try:
@@ -173,7 +202,10 @@ def rename_new(src: Path, dst: Path) -> None:
         e = ctypes.get_errno()
         if e not in (errno.EINVAL, errno.ENOSYS):
             raise OSError(e, os.strerror(e), str(src))
-    # This filesystem can't do it in one step. The caller has just checked dst.
+    # This filesystem can't do it in one step (NFS, NTFS through ntfs-3g). Look again right
+    # before: only a file that another program creates in this very instant could be missed.
+    if os.path.lexists(dst):
+        raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(dst))
     os.rename(src, dst)
 
 
@@ -352,9 +384,134 @@ def keep_awake() -> subprocess.Popen | None:
         return None
 
 
+# ---------------------------------------------------------------- jobs
+
+class Job:
+    """Anything the window can pause and stop. Runs ffmpeg with a watchdog."""
+
+    def __init__(self, emit=None):
+        self.emit = emit or (lambda kind, **data: None)
+        self._proc: subprocess.Popen | None = None
+        # Reentrant: Ctrl+C can call stop() while this very thread is starting ffmpeg.
+        self._proc_lock = threading.RLock()
+        self._pauses: set[str] = set()
+        self._stop = threading.Event()
+
+    def checkpoint(self) -> None:
+        """For loops in Python: waits while paused, raises Stop when stopped."""
+        while self._pauses and not self._stop.is_set():
+            time.sleep(0.1)
+        if self._stop.is_set():
+            raise Stop
+
+    def pause(self, why: str = "user") -> None:
+        with self._proc_lock:
+            self._pauses.add(why)
+            if self._proc and self._proc.poll() is None:
+                self._proc.send_signal(signal.SIGSTOP)
+
+    def resume(self, why: str = "user") -> None:
+        with self._proc_lock:
+            self._pauses.discard(why)
+            if not self._pauses and self._proc and self._proc.poll() is None:
+                self._proc.send_signal(signal.SIGCONT)
+
+    def stop(self) -> None:
+        self._stop.set()
+        with self._proc_lock:
+            if self._proc and self._proc.poll() is None:
+                # kill, not terminate: ffmpeg would first finish its queue, which can
+                # take minutes, and the unfinished copy is thrown away anyway.
+                self._proc.kill()
+
+    def _ffmpeg(self, args: list[str], on_time=None, cwd=None,
+                too_big=None) -> tuple[int, list[str], int]:
+        """Returns (exit code, log lines, frames written).
+
+        too_big: (file, bytes). Gives up as soon as the file is larger than that.
+        """
+        cmd = ["ffmpeg", "-nostdin", "-hide_banner", "-nostats", "-loglevel", "level+info",
+               "-progress", "pipe:1"] + args
+        if shutil.which("nice"):
+            cmd = ["nice", "-n", "19"] + cmd
+        if shutil.which("ionice"):
+            cmd = ["ionice", "-c", "3"] + cmd
+        if shutil.which("setpriv"):
+            # If this program is killed, ffmpeg must not keep writing on its own.
+            cmd = ["setpriv", "--pdeathsig", "KILL"] + cmd
+        if self._stop.is_set():
+            raise Stop
+        with self._proc_lock:
+            p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE, text=True, errors="replace", cwd=cwd,
+                                 # so that Ctrl+C reaches only us, and we stop it properly
+                                 start_new_session=True)
+            self._proc = p
+            if self._stop.is_set():      # stop() came while it was starting
+                p.kill()
+            if self._pauses:
+                p.send_signal(signal.SIGSTOP)
+        # Keep the start and end of the log, and every error up to a sane number.
+        head, tail, errors = [], deque(maxlen=200), []
+
+        def read_log():
+            for line in p.stderr:
+                line = line.rstrip()
+                if len(head) < 300:
+                    head.append(line)
+                else:
+                    tail.append(line)
+                if is_error(line) and len(errors) < 200:
+                    errors.append(line)
+
+        reader = threading.Thread(target=read_log, daemon=True)
+        reader.start()
+        ended = threading.Event()
+        gave_up: list[Problem] = []
+        position = [None]
+
+        def watch():
+            last, since = None, time.monotonic()
+            while not ended.wait(1):
+                if too_big and too_big[0].exists() and too_big[0].stat().st_size > too_big[1]:
+                    gave_up.append(NoSaving())
+                elif self._pauses or position[0] != last:
+                    last, since = position[0], time.monotonic()
+                elif time.monotonic() - since > STALL_SECONDS:
+                    gave_up.append(Problem(f"no progress for {STALL_SECONDS // 60} minutes, "
+                                           f"so it was stopped"))
+                if gave_up:
+                    p.kill()
+                    return
+        threading.Thread(target=watch, daemon=True).start()
+        frames = 0
+        for line in p.stdout:
+            key, _, value = line.strip().partition("=")
+            if key in ("frame", "out_time_us", "total_size"):
+                position[0] = (position[0] or {}) | {key: value}
+            if key == "frame" and value.strip().isdigit():
+                frames = int(value)
+            elif key == "out_time_us" and on_time and value.lstrip("-").isdigit():
+                on_time(max(0, int(value)) / 1e6)
+        p.wait()
+        ended.set()
+        reader.join()
+        p.stdout.close()
+        p.stderr.close()
+        with self._proc_lock:
+            self._proc = None
+        if self._stop.is_set():
+            raise Stop
+        if gave_up:
+            raise gave_up[0]
+        lines = head + list(tail)
+        seen = set(lines)
+        return p.returncode, lines + [e for e in errors if e not in seen], frames
+
+
 # ---------------------------------------------------------------- the project
 
-class Project:
+class Project(Job):
     """One folder of videos."""
 
     def __init__(self, folder: str | Path, emit=None):
@@ -371,13 +528,8 @@ class Project:
                 raise Problem(f"'{own}' is a link to another place. Remove the link first.")
         self.state_path = self.converted / "state.json"
         self.log_path = self.converted / "h265.log"
-        self.emit = emit or (lambda kind, **data: None)
+        super().__init__(emit)
         self.items: dict[str, Item] = {}
-        self._proc: subprocess.Popen | None = None
-        # Reentrant: Ctrl+C can call stop() while this very thread is starting ffmpeg.
-        self._proc_lock = threading.RLock()
-        self._pauses: set[str] = set()
-        self._stop = threading.Event()
         self._lock_file = None
         self.state = self._load_state()
 
@@ -388,7 +540,9 @@ class Project:
             return {"version": 1, "files": {}}
         try:
             state = json.loads(self.state_path.read_text("utf-8"))
-            for rec in state["files"].values():
+            for rel, rec in state["files"].items():
+                if not self._plain(rel):
+                    raise ValueError("it names a file outside this folder")
                 rec["src_size"] + rec["src_mtime_ns"]
                 if rec["status"] in ("verified", "replaced", "replacing"):
                     rec["out_size"] + len(rec["sha256"])
@@ -399,7 +553,7 @@ class Project:
 
     def _save_state(self) -> None:
         tmp = self.state_path.with_name("state.json.new")
-        with open(tmp, "w", encoding="utf-8") as f:
+        with open_own(tmp, "w") as f:
             json.dump(self.state, f, indent=1, ensure_ascii=False)
             f.flush()
             os.fsync(f.fileno())
@@ -407,17 +561,20 @@ class Project:
         fsync_path(self.converted)
 
     def log(self, message: str) -> None:
-        line = f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {message}"
+        line = f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {printable(message)}"
         if self.converted.is_dir():
-            with open(self.log_path, "a", encoding="utf-8") as f:
+            with open_own(self.log_path, "a") as f:
                 f.write(line + "\n")
         self.emit("log", text=line)
 
     def _lock(self) -> None:
         self.converted.mkdir(exist_ok=True)
+        for own in (self.state_path, self.state_path.with_name("state.json.new"), self.log_path):
+            if own.is_symlink():             # said now, not halfway through a job
+                raise Problem(f"'{own}' isn't a normal file. Nothing was changed.")
         # Python files aren't inherited by child processes, so unlike the old
         # script a leftover "sleep" can't keep this lock held.
-        self._lock_file = open(self.converted / ".lock", "w")
+        self._lock_file = open_own(self.converted / ".lock", "w")
         try:
             fcntl.flock(self._lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
@@ -437,6 +594,20 @@ class Project:
             self._lock_file = None
 
     # --- paths
+
+    @staticmethod
+    def _plain(rel: str) -> bool:
+        """Is this a name that scan() could have written down? state.json is only a file, and it
+        may come with a folder from someone else."""
+        p = PurePosixPath(rel)
+        return bool(p.parts) and str(p) == rel and not p.is_absolute() and ".." not in p.parts \
+            and "\0" not in rel and p.parts[0] not in OWN_FOLDERS and p.suffix.lower() in VIDEO_EXTS
+
+    def _at_home(self, *paths: Path) -> None:
+        """No folder on the way to these may be a link that leads somewhere else."""
+        for path in paths:
+            if path.parent.resolve() != path.parent:
+                raise Problem(f"'{path.parent}' is, or lies behind, a link to another place")
 
     def src(self, rel: str) -> Path:
         return self.root / rel
@@ -464,7 +635,8 @@ class Project:
     def _finish_interrupted_work(self) -> None:
         changed = False
         for rel, rec in self.state["files"].items():
-            if rec["status"] == "verified" and not self.out(rel).exists() \
+            if rec["status"] == "verified" and self.part(rel).parent.resolve() == self.part(rel).parent \
+                    and not self.out(rel).exists() and not self.part(rel).is_symlink() \
                     and self.part(rel).exists() \
                     and self.part(rel).stat().st_size == rec["out_size"]:
                 # Power went between "passed" and the rename. The checksum is
@@ -486,6 +658,8 @@ class Project:
         if changed:
             self._save_state()
         for leftover in self.converted.rglob("*" + PART_SUFFIX):
+            if leftover.is_symlink() or leftover.parent.resolve() != leftover.parent:
+                continue                     # not made by h265er
             discard_own_file(leftover, self.converted)
             self.log(f"Cleared an unfinished conversion: {leftover.name}")
 
@@ -609,112 +783,6 @@ class Project:
                     # tried and not smaller; the other encoder may do better
                     or (i.status == "skipped" and i.record)))]
 
-    # --- running ffmpeg, with pause and stop
-
-    def pause(self, why: str = "user") -> None:
-        with self._proc_lock:
-            self._pauses.add(why)
-            if self._proc and self._proc.poll() is None:
-                self._proc.send_signal(signal.SIGSTOP)
-
-    def resume(self, why: str = "user") -> None:
-        with self._proc_lock:
-            self._pauses.discard(why)
-            if not self._pauses and self._proc and self._proc.poll() is None:
-                self._proc.send_signal(signal.SIGCONT)
-
-    def stop(self) -> None:
-        self._stop.set()
-        with self._proc_lock:
-            if self._proc and self._proc.poll() is None:
-                # kill, not terminate: ffmpeg would first finish its queue, which can
-                # take minutes, and the unfinished copy is thrown away anyway.
-                self._proc.kill()
-
-    def _ffmpeg(self, args: list[str], on_time=None, cwd=None,
-                too_big=None) -> tuple[int, list[str], int]:
-        """Returns (exit code, log lines, frames written).
-
-        too_big: (file, bytes). Gives up as soon as the file is larger than that.
-        """
-        cmd = ["ffmpeg", "-nostdin", "-hide_banner", "-nostats", "-loglevel", "level+info",
-               "-progress", "pipe:1"] + args
-        if shutil.which("nice"):
-            cmd = ["nice", "-n", "19"] + cmd
-        if shutil.which("ionice"):
-            cmd = ["ionice", "-c", "3"] + cmd
-        if shutil.which("setpriv"):
-            # If this program is killed, ffmpeg must not keep writing on its own.
-            cmd = ["setpriv", "--pdeathsig", "KILL"] + cmd
-        if self._stop.is_set():
-            raise Stop
-        with self._proc_lock:
-            p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                 stderr=subprocess.PIPE, text=True, errors="replace", cwd=cwd,
-                                 # so that Ctrl+C reaches only us, and we stop it properly
-                                 start_new_session=True)
-            self._proc = p
-            if self._stop.is_set():      # stop() came while it was starting
-                p.kill()
-            if self._pauses:
-                p.send_signal(signal.SIGSTOP)
-        # Keep the start and end of the log, and every error up to a sane number.
-        head, tail, errors = [], deque(maxlen=200), []
-
-        def read_log():
-            for line in p.stderr:
-                line = line.rstrip()
-                if len(head) < 300:
-                    head.append(line)
-                else:
-                    tail.append(line)
-                if is_error(line) and len(errors) < 200:
-                    errors.append(line)
-
-        reader = threading.Thread(target=read_log, daemon=True)
-        reader.start()
-        ended = threading.Event()
-        gave_up: list[Problem] = []
-        position = [None]
-
-        def watch():
-            last, since = None, time.monotonic()
-            while not ended.wait(1):
-                if too_big and too_big[0].exists() and too_big[0].stat().st_size > too_big[1]:
-                    gave_up.append(NoSaving())
-                elif self._pauses or position[0] != last:
-                    last, since = position[0], time.monotonic()
-                elif time.monotonic() - since > STALL_SECONDS:
-                    gave_up.append(Problem(f"no progress for {STALL_SECONDS // 60} minutes, "
-                                           f"so it was stopped"))
-                if gave_up:
-                    p.kill()
-                    return
-        threading.Thread(target=watch, daemon=True).start()
-        frames = 0
-        for line in p.stdout:
-            key, _, value = line.strip().partition("=")
-            if key in ("frame", "out_time_us", "total_size"):
-                position[0] = (position[0] or {}) | {key: value}
-            if key == "frame" and value.strip().isdigit():
-                frames = int(value)
-            elif key == "out_time_us" and on_time and value.lstrip("-").isdigit():
-                on_time(max(0, int(value)) / 1e6)
-        p.wait()
-        ended.set()
-        reader.join()
-        p.stdout.close()
-        p.stderr.close()
-        with self._proc_lock:
-            self._proc = None
-        if self._stop.is_set():
-            raise Stop
-        if gave_up:
-            raise gave_up[0]
-        lines = head + list(tail)
-        seen = set(lines)
-        return p.returncode, lines + [e for e in errors if e not in seen], frames
-
     # --- encode
 
     def _encode(self, src: Path, dst: Path, info: dict, s: Settings,
@@ -742,8 +810,11 @@ class Project:
             # Never recreate it here: after an unplugged drive, this path is just an
             # empty mount point on the system disk.
             raise Problem("the folder is gone")
+        self._at_home(dst)
+        if dst.is_symlink():
+            raise Problem(f"'{dst}' is a link to another place")
         dst.parent.mkdir(parents=True, exist_ok=True)
-        discard_own_file(dst, self.converted)   # also refuses if dst is a link elsewhere
+        discard_own_file(dst, self.converted)
         limit = None if cut else (dst, src.stat().st_size * (1 - MIN_SAVING))
         code, lines, frames = self._ffmpeg(
             before + cut + ["-i", str(src),
@@ -790,6 +861,9 @@ class Project:
         a_out, a_src = audio_streams(info), audio_streams(src_info)
         if len(a_out) != len(a_src):
             raise Problem("a sound track is missing")
+        for o, i in zip(a_out, a_src):
+            if o.get("channels") != i.get("channels"):
+                raise Problem(f"the sound has {o.get('channels')} channels instead of {i.get('channels')}")
         if not cut:
             for o, i in [(v, sv)] + list(zip(a_out, a_src)):
                 d_o, d_i = as_float(o.get("duration")), as_float(i.get("duration"))
@@ -808,7 +882,8 @@ class Project:
                 # one black and one white square: whatever is behind them, one is wrong
                 patch = "".join(f"drawbox=x=iw*{x}:y=ih*0.4:w=iw/12:h=iw/12:color={c}:t=fill,"
                                 for x, c in ((0.3, "black"), (0.5, "white")))
-                tone = ",aeval='val(0)+0.9*sin(2*PI*700*t)'"
+                # far louder than any sound can be, one tone for each of the two comparisons
+                tone = ",aeval='val(ch)+8*sin(2*PI*700*t)+8*sin(2*PI*8000*t)':c=same"
 
             def prepare(n, name):
                 return (f"[{n}:V:0]{patch if n == 0 else ''}metadata=mode=add:key=t:value=1,"
@@ -817,15 +892,16 @@ class Project:
                         f"split=2[{name}1][{name}];[{name}]scale=96:54:flags=area[{name}2];")
             graph = (
                 prepare(0, "new") + prepare(1, "old")
-                + "[new1][old1]ssim=shortest=1:stats_file=ssim.txt[s];"
-                "[new2][old2]blend=all_mode=difference:shortest=1,signalstats"
+                + "[new1][old1]ssim=stats_file=ssim.txt[s];"
+                "[new2][old2]blend=all_mode=difference,signalstats"
                 # one value per file: a three-hour video has 300,000 frames
                 + "".join(f",metadata=mode=print:key=lavfi.signalstats.{c}MAX:file=tile{c}.txt"
                           for c in "YUV") + "[t]")
             maps = ["-map", "[s]", "-map", "[t]"]
             for n in range(len(a_src)):
-                graph += ";" + sound_graph(n, fault=tone)
-                maps += ["-map", f"[x{n}]", "-map", f"[y{n}]"]
+                part, outputs = sound_graph(n, fault=tone)
+                graph += ";" + part
+                maps += outputs
             code, lines, _ = self._ffmpeg(
                 ["-i", str(dst)] + cut + ["-i", str(src), "-filter_complex", graph]
                 + maps + ["-fps_mode", "passthrough", "-f", "null", "-"],
@@ -839,11 +915,13 @@ class Project:
                 raise Problem("the original has damaged parts: " + first_error(errors or lines))
             metrics = read_metrics(Path(tmp))
             if plant_fault:
-                if len(metrics["bad"]) != frames or not all(
-                        compare_sound(Path(tmp), n) for n in range(len(a_src))):
+                heard = [{(kind, ch) for kind, _, ch in sound_faults(Path(tmp), n) or []} for n in range(len(a_src))]
+                if len(metrics["bad"]) != frames or any(
+                        len(h) != 2 * (n := int(a.get("channels") or 0)) - (n >= 6) for h, a in zip(heard, a_src)):
                     raise Problem("the check itself doesn't work with this version of ffmpeg: it "
                                   "missed a fault that was planted on purpose")
                 return metrics
+            had, has = (len(printed(Path(tmp) / f"time-{x}.txt", "time")) for x in ("old", "new"))
             late = compare_times(Path(tmp))
             sound_problem = ""
             for n in range(len(a_src)):
@@ -854,9 +932,9 @@ class Project:
                     files = ["-i", str(dst)] + cut + ["-i", str(src)]
                     shift = self._find_shift(files, n, bad[1], Path(tmp))
                     if shift:
+                        graph, outputs = sound_graph(n, shift)
                         code, lines, _ = self._ffmpeg(
-                            files + ["-filter_complex", sound_graph(n, shift), "-map", f"[x{n}]",
-                                     "-map", f"[y{n}]", "-f", "null", "-"], cwd=tmp)
+                            files + ["-filter_complex", graph] + outputs + ["-f", "null", "-"], cwd=tmp)
                         if code == 0 and not any(is_error(l) for l in lines) \
                                 and compare_sound(Path(tmp), n) is None:
                             bad = None
@@ -864,6 +942,8 @@ class Project:
                     sound_problem = bad[0]
                     break
 
+        if had != has:
+            raise Problem(f"the original has {had} frames, but the result has {has}")
         if metrics["frames"] != frames:
             raise Problem(f"only {metrics['frames']} of {frames} frames could be compared")
         if metrics["bad"]:
@@ -880,7 +960,7 @@ class Project:
     def _find_shift(self, files: list[str], track: int, second: int, tmp: Path) -> int:
         """Best shift of the old sound in samples at 48 kHz, at most 5 ms either way."""
         reach, size = 240, 4800
-        graph = ";".join(f"[{i}:a:{track}]{SOUND},atrim=start={second}:end={second + 1},"
+        graph = ";".join(f"[{i}:a:{track}]{SOUND},{LOW},aformat=channel_layouts=mono,atrim=start={second}:end={second + 1},"
                          f"aformat=sample_fmts=s16[{o}]" for i, o in ((0, "n"), (1, "o")))
         self._ffmpeg(files + ["-filter_complex", graph]
                      + ["-map", "[n]", "-f", "s16le", "-y", "new.raw",
@@ -912,6 +992,8 @@ class Project:
         """Original on top, converted below, at three moments."""
         times = [duration * 0.1, duration * 0.5 if worst is None else worst, duration * 0.9]
         pic = self.preview(rel)
+        if pic.is_symlink() or pic.parent.resolve() != pic.parent:
+            return
         pic.parent.mkdir(exist_ok=True)
         inputs, graph = [], ""
         for n, t in enumerate(times):
@@ -1116,6 +1198,8 @@ class Project:
                 except PictureProblem as e:
                     self._make_preview(it.rel, part, it.duration, e.metrics["worst"] / fps)
                     raise
+                # Kept so that a lost original can be recognised, and proven, by "rescue".
+                rec["src_sha256"] = self._sha256(src, fresh=False)
                 now = src.stat()
                 if (now.st_size, now.st_mtime_ns) != (st.st_size, st.st_mtime_ns):
                     raise Problem("the original changed while it was being converted")
@@ -1154,14 +1238,15 @@ class Project:
         self.log(f"{status.upper()}  {it.rel}: {detail}")
         return status, detail, rec
 
-    def _sha256(self, path: Path) -> str:
-        drop_cache(path)
+    def _sha256(self, path: Path, fresh: bool = True) -> str:
+        """fresh: read from the disk itself, not from what is still in memory."""
+        if fresh:
+            drop_cache(path)
         h = hashlib.sha256()
         with open(path, "rb") as f:
             while chunk := f.read(1 << 22):
                 h.update(chunk)
-                if self._stop.is_set():
-                    raise Stop
+                self.checkpoint()
         return h.hexdigest()
 
     # --- replace and undo: moves only
@@ -1200,6 +1285,7 @@ class Project:
         if not self._same_original(rel, rec):
             raise Problem("the original has changed or moved since it was converted")
         out, place = self.out(rel), self.place(rel)
+        self._at_home(self.src(rel), self.held(rel), out, place)
         if not out.exists():
             raise Problem("the converted file is missing")
         if self._sha256(out) != rec["sha256"]:
@@ -1226,6 +1312,7 @@ class Project:
         src, held, out, place = self.src(rel), self.held(rel), self.out(rel), self.place(rel)
         if not held.exists():
             return           # the original never left
+        self._at_home(src, held, out, place)
         rec, st = self.state["files"][rel], held.stat()
         if (st.st_size, st.st_mtime_ns) != (rec["src_size"], rec["src_mtime_ns"]):
             raise Problem(f"the file in {self.originals.name} isn't the original of this one")
@@ -1378,35 +1465,77 @@ def compare_times(folder: Path) -> str:
     return ""
 
 
-# Compared below 4 kHz, because AAC may legitimately replace hiss with other hiss.
-SOUND = ("aformat=sample_fmts=flt:sample_rates=48000:channel_layouts=mono,"
-         "aresample=async=1:first_pts=0,lowpass=f=4000,lowpass=f=4000")
+# Each channel is compared by itself: mixed together, a dead or swapped channel can hide.
+# Below 4 kHz the two are subtracted. Above, AAC may legitimately replace hiss with other
+# hiss of the same loudness, so there the loudness is compared.
+SOUND = "aformat=sample_fmts=flt:sample_rates=48000,aresample=async=1:first_pts=0"
+LOW = "lowpass=f=4000,lowpass=f=4000"
+HIGH = "highpass=f=5000,highpass=f=5000,lowpass=f=12000"
 
 
-def sound_graph(n: int, shift: int = 0, fault: str = "") -> str:
-    """Subtract the new sound from the old and write down, second by second, how loud
-    the old sound is (soundN.txt) and how loud the remainder is (restN.txt)."""
+def sound_graph(n: int, shift: int = 0, fault: str = "") -> tuple[str, list[str]]:
+    """Subtract the new sound from the old and write down, second by second and channel by
+    channel, how loud the old sound is (soundN.txt), how loud the remainder is (restN.txt),
+    and how loud the treble is in both (oldhighN.txt, newhighN.txt)."""
     move = {True: f",adelay={shift}S:all=1", False: f",atrim=start_sample={-shift},"
             f"asetpts=PTS-STARTPTS"}[shift > 0] if shift else ""
-    level = ("asetnsamples=48000,astats=metadata=1:reset=1:measure_perchannel=none:"
-             "measure_overall=RMS_level,"
-             "ametadata=mode=print:key=lavfi.astats.Overall.RMS_level:file=")
-    return (f"[0:a:{n}]{SOUND}{fault}[p{n}];[1:a:{n}]{SOUND}{move},asplit[q{n}][r{n}];"
+    level = ("asetnsamples=48000,astats=metadata=1:reset=1:measure_overall=none:"
+             "measure_perchannel=RMS_level,ametadata=mode=print:file=")
+    return (f"[0:a:{n}]{SOUND}{fault},asplit[pl{n}][ph{n}];[1:a:{n}]{SOUND}{move},asplit[ql{n}][qh{n}];"
+            f"[pl{n}]{LOW}[p{n}];[ql{n}]{LOW},asplit[q{n}][r{n}];"
             # volume=-1 flips the sign. (ffmpeg 7 ignores negative weights in amix.)
-            f"[q{n}]volume=-1:precision=float[m{n}];[p{n}][m{n}]amix=normalize=0,{level}rest{n}.txt[x{n}];"
-            f"[r{n}]{level}sound{n}.txt[y{n}]")
+            f"[q{n}]volume=-1:precision=float[m{n}];[p{n}][m{n}]amix=normalize=0,{level}rest{n}.txt[w{n}];"
+            f"[r{n}]{level}sound{n}.txt[x{n}];"
+            f"[ph{n}]{HIGH},{level}newhigh{n}.txt[y{n}];[qh{n}]{HIGH},{level}oldhigh{n}.txt[z{n}]"), \
+        [x for o in "wxyz" for x in ("-map", f"[{o}{n}]")]
+
+
+def loudness(path: Path) -> list[list[float]]:
+    """[second][channel] in dB"""
+    out = []
+    if path.exists():
+        for line in path.read_text().splitlines():
+            if line.startswith("frame:"):
+                out.append([])
+            elif out and ".RMS_level=" in line:
+                out[-1].append(as_float(line.rpartition("=")[2], float("nan")))
+    return out
+
+
+def sound_faults(folder: Path, track: int) -> list[tuple[str, int, int]] | None:
+    """[(kind, second, channel)] where the sound differs. None if it couldn't be compared."""
+    old, rest, old_high, new_high = (loudness(folder / f"{x}{track}.txt")
+                                     for x in ("sound", "rest", "oldhigh", "newhigh"))
+    if not old or max(map(len, (old, rest, old_high, new_high))) - min(map(len, (old, rest, old_high, new_high))) > 1 \
+            or len({len(x) for part in (old, rest, old_high, new_high) for x in part}) != 1 or not old[0]:
+        return None
+    out = []
+    for second, rows in enumerate(zip(old, rest, old_high, new_high)):
+        # Next to something loud, this much quieter can't be heard, and AAC spends no bits on it.
+        masked = max(SOUND_FLOOR, max((x for x in rows[0] + rows[2] if x == x), default=SOUND_FLOOR) - SOUND_MASKED)
+        for ch, (o, r, oh, nh) in enumerate(zip(*rows)):
+            # AAC keeps only the deepest sound of a subwoofer channel, which is all it should hold.
+            sub = ch == 3 and len(rows[0]) >= 6
+            if not (r <= masked or r <= o - (SUBWOOFER_MARGIN if sub else SOUND_MARGIN)):
+                out.append(("sound", second, ch))
+            if sub:
+                continue
+            if not (oh <= masked and nh <= masked) and not abs(max(oh, masked) - max(nh, masked)) <= TREBLE_MARGIN:
+                out.append(("treble", second, ch))
+    return out
 
 
 def compare_sound(folder: Path, track: int) -> tuple[str, int | None] | None:
     """None if the sound matches, else (what's wrong, at which second)."""
-    old = printed(folder / f"sound{track}.txt", "value")
-    rest = printed(folder / f"rest{track}.txt", "value")
-    if abs(len(old) - len(rest)) > 1 or not old:
+    faults = sound_faults(folder, track)
+    if faults is None:
         return "the sound couldn't be compared", None
-    for second, (o, r) in enumerate(zip(old, rest)):
-        if not (r <= SOUND_FLOOR or r <= o - SOUND_MARGIN):
-            return f"the sound is different at {second // 60}:{second % 60:02d}", second
-    return None
+    if not faults:
+        return None
+    kind, second, ch = faults[0]
+    only = "" if len({c for _, _, c in faults}) > 1 or ch == 0 and len(loudness(folder / f"sound{track}.txt")[0]) == 1 \
+        else f" in channel {ch + 1}"
+    return f"the {kind} is different{only} at {second // 60}:{second % 60:02d}", second
 
 
 def read_metrics(folder: Path) -> dict:
@@ -1468,7 +1597,7 @@ def main(argv: list[str] | None = None) -> int:
         elif kind == "progress" and tty:
             left = f" | {human_time(d['left'])} left" if d.get("left") else ""
             pct = f" {d['overall'] * 100:.0f}%" if "overall" in d else ""
-            print(f"\r\033[K[{d['done']}/{d['total']}]{pct}{left} {d['stage']} {d['rel']}"[:shutil.get_terminal_size().columns - 1],
+            print(f"\r\033[K[{d['done']}/{d['total']}]{pct}{left} {d['stage']} {printable(d['rel'])}"[:shutil.get_terminal_size().columns - 1],
                   end="", flush=True)
 
     def ask(question: str) -> bool:
@@ -1498,7 +1627,7 @@ def main(argv: list[str] | None = None) -> int:
             damaged = [(r, e) for r, e in results if e]
             print()
             for rel, errors in damaged:
-                print(f"DAMAGED  {rel}\n         {errors[0]}")
+                print(f"DAMAGED  {printable(rel)}\n         {printable(errors[0])}")
             print(f"{len(results)} checked, {len(damaged)} damaged.")
             return 1 if damaged else 0
 
@@ -1507,7 +1636,7 @@ def main(argv: list[str] | None = None) -> int:
         by = lambda st: [i for i in items if i.status == st]
         if a.command == "list":
             for i in items:
-                print(f"{STATUS_WORD[i.status]:9} {human(i.size):>8}  {i.rel}  {i.detail}")
+                print(f"{STATUS_WORD[i.status]:9} {human(i.size):>8}  {printable(i.rel)}  {printable(i.detail)}")
             return 0
         if a.command in ("swap", "undo"):
             rels = [i.rel for i in by("verified" if a.command == "swap" else "replaced")]
@@ -1520,14 +1649,14 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
             problems = [r for r in (p.replace if a.command == "swap" else p.undo)(rels) if r[1]]
             for rel, why in problems:
-                print(f"LEFT ALONE  {rel}: {why}")
+                print(f"LEFT ALONE  {printable(rel)}: {printable(why)}")
             if a.command == "swap":
                 print(f"To free the space, delete '{p.originals}' yourself.")
             return 1 if problems else 0
 
         s = Settings(encoder=CPU if a.cpu else GPU, minutes=a.time, retry_failed=a.retry)
         for i in by("attention") + by("skipped") + by("failed"):
-            print(f"{STATUS_WORD[i.status]}: {i.rel}: {i.detail}")
+            print(f"{STATUS_WORD[i.status]}: {printable(i.rel)}: {printable(i.detail)}")
         if not p.pending(s):
             print("Nothing to convert.")
             return 0

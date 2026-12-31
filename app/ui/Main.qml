@@ -22,6 +22,7 @@ ApplicationWindow {
     Shortcut { sequence: "Ctrl+1"; onActivated: tabs.current = 0 }
     Shortcut { sequence: "Ctrl+2"; onActivated: tabs.current = 1 }
     Shortcut { sequence: "Ctrl+3"; onActivated: tabs.current = 2 }
+    Shortcut { sequence: "Ctrl+4"; onActivated: tabs.current = 3 }
     Shortcut { sequences: [StandardKey.Find]; enabled: App.folder !== ""; onActivated: { tabs.current = 0; convert.find() } }
     Shortcut { sequences: [StandardKey.Open]; enabled: !App.job; onActivated: App.pickFolder() }
     Shortcut { sequences: [StandardKey.Refresh]; enabled: !App.job; onActivated: App.rescan() }
@@ -52,8 +53,8 @@ ApplicationWindow {
             Tabs {
                 id: tabs
                 Layout.leftMargin: -4
-                names: ["Convert", "Review", "Check"]
-                badges: [0, App.reviewRows.count, 0]
+                names: ["Convert", "Review", "Check", "Rescue"]
+                badges: [0, App.reviewRows.count, 0, 0]
             }
             Item { Layout.fillWidth: true }
             Label {
@@ -70,6 +71,7 @@ ApplicationWindow {
             ConvertPage { id: convert; anchors.fill: parent; visible: tabs.current === 0; onCompare: (rel, from) => peek.show(rel, from) }
             ReviewPage { anchors.fill: parent; visible: tabs.current === 1 }
             CheckPage { anchors.fill: parent; visible: tabs.current === 2 }
+            RescuePage { anchors.fill: parent; visible: tabs.current === 3 }
         }
 
         Rectangle {     // results and problems, in place, never in a pop-up
@@ -93,7 +95,7 @@ ApplicationWindow {
                 Btn {
                     visible: App.noteAction && !(App.noteAction === "Review" && tabs.current === 1)
                     text: App.noteAction
-                    onClicked: App.noteAction === "Review" ? tabs.current = 1 : App.openIn("old")
+                    onClicked: App.noteAction === "Review" ? tabs.current = 1 : App.noteAction === "Open" ? Rescue.openFolder() : App.openIn("old")
                 }
                 Btn { kind: "icon"; glyph: "close"; tip: "Close"; onClicked: App.dismiss() }
             }
@@ -138,7 +140,7 @@ ApplicationWindow {
         contentItem: Column {
             spacing: 18
             Label { text: "Still working"; font.pixelSize: Theme.large; font.weight: Theme.bold }
-            Label { text: "The current file will start over next time. Originals are safe."; color: Theme.soft }
+            Label { text: App.quitText; color: Theme.soft }
             Row {
                 spacing: Theme.gap
                 Btn { text: "Keep going"; focus: true; onClicked: quit.close() }

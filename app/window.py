@@ -26,6 +26,7 @@ except ImportError as e:
 
 import core
 from core import CPU, GPU, Problem, Project, Settings, Stop, human, human_time
+from rescue_window import CardMap, Saver
 
 HERE = Path(__file__).resolve().parent
 ORDER = {"attention": 0, "failed": 1, "working": 2, "pending": 2, "verified": 3, "replaced": 4,
@@ -186,6 +187,8 @@ class App(QObject):
         self._tests: dict[str, dict] = {}
         self._encoder, self._minutes, self._retry, self._all = GPU, 0, False, False
         self.closing = False
+        self.saver = Saver(self, Rows)
+        self.changed.connect(self.saver.changed)
         missing = core.missing_tools()
         if missing:
             self.say(f"{' and '.join(missing)} missing. Install ffmpeg first.", "bad")
@@ -226,6 +229,12 @@ class App(QObject):
     @Property(QObject, constant=True)
     def checkRows(self):
         return self.checked
+
+    @Property(str, notify=changed)
+    def quitText(self):
+        if self._d["job"] in ("rescue", "second"):
+            return "It carries on from here next time. Nothing is lost."
+        return "The current file will start over next time. Originals are safe."
 
     @Property(str, constant=True)
     def version(self):
@@ -321,7 +330,7 @@ class App(QObject):
     def dismiss(self):
         self.say("")
 
-    def start_job(self, name, project, job, done):
+    def start_job(self, name, project, job, done, failed=None):
         if self.worker or self.closing:
             return
         self.active = project
@@ -329,7 +338,7 @@ class App(QObject):
         project.emit = lambda kind, **d: w.event.emit(kind, d)
         w.event.connect(self._event)
         w.result.connect(lambda r: self._finish(lambda: done(r)))
-        w.problem.connect(lambda m: self._finish(lambda: self._problem(m)))
+        w.problem.connect(lambda m: self._finish(lambda: (failed or self._problem)(m)))
         self.set(self.progressed, stage="", current="", progress=0.0, share=0.0, left="")
         self.set(job=name, paused=False, note="")
         w.start()
@@ -370,6 +379,8 @@ class App(QObject):
                 self.files.change(self.row_of[d["rel"]], **self._file_row(it))
             self.set(self.progressed, share=0.0)
             self._draw_clips()
+        elif kind == "found":
+            self.saver.arrived(d["result"])
         elif kind == "temp":
             self.set(drive=f"Drive {d['value']}°C", hot=d["hot"])
         elif kind == "checked":
@@ -689,9 +700,11 @@ def build(args=()):
     for f in sorted((HERE / "fonts").glob("*.ttf")):
         QFontDatabase.addApplicationFont(str(f))
     qmlRegisterType(Strip, "Parts", 1, 0, "Strip")
+    qmlRegisterType(CardMap, "Parts", 1, 0, "CardMap")
     state = App()
     engine = QQmlApplicationEngine()
     engine.rootContext().setContextProperty("App", state)
+    engine.rootContext().setContextProperty("Rescue", state.saver)
     engine.load(QUrl.fromLocalFile(str(HERE / "ui" / "Main.qml")))
     if not engine.rootObjects():
         sys.exit("The window couldn't be loaded. Qt Quick may be missing: "

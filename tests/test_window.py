@@ -11,6 +11,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("QT_QUICK_BACKEND", "software")
@@ -414,6 +415,178 @@ class Window(unittest.TestCase):
             for bg in bgs:
                 a, b = sorted((light(t.property(fg)), light(t.property(bg))))
                 self.assertGreaterEqual((b + 0.05) / (a + 0.05), 4.5, f"{fg} on {bg}")
+
+
+
+class RescuePage(unittest.TestCase):
+    """The whole trip through the fourth tab, with a made-up card reader."""
+
+    @classmethod
+    def setUpClass(cls):
+        import card
+        import test_rescue as t
+        cls.t, cls.cards = t, card
+        k = t.Card()
+        cls.clips = [t.last(t.make("h264", 6, s)) for s in (2, 3)]
+        k.add(cls.clips[0])
+        at = k.add(cls.clips[1])
+        k.wreck(at, len(cls.clips[1]) * 5 // 10 // t.CL * t.CL)
+        k.add(t.headless(t.last(t.make("h264", 6, 4))))
+        k.junk()
+        k.add(t.last(t.make("hevc", 4, 5, "mp4", t.AAC, size="848x480")))
+        cls.bytes = bytes(k.b)
+
+    def setUp(self):
+        t = self.t
+        self.dir = Path(tempfile.mkdtemp(prefix="h265er rescue "))
+        self.card = self.dir / "card"
+        self.card.write_bytes(self.bytes)
+        self.sample = self.dir / "MVI_0741.MOV"
+        self.sample.write_bytes(t.last(t.make("h264", 4, 30)))
+        drive = {"path": str(self.card), "size": len(self.bytes), "name": "Reader", "labels": ["EOS_DIGITAL"],
+                 "mounts": [], "removable": True, "parts": [], "solid": False, "hub": True, "why": ""}
+        system = {**drive, "path": "/dev/nvme0n1", "labels": ["root"], "why": "This computer runs from it"}
+        self.drives = [drive, system]
+        self.disks = lambda p: {"/dev/b"} if "second" in str(p) else {"/dev/a"}
+        for p in (mock.patch.object(self.cards, "drives", lambda kinds=0: list(self.drives)),
+                  mock.patch.object(self.cards, "open_card", lambda path, size: os.open(path, os.O_RDONLY)),
+                  mock.patch.object(self.cards, "disks_under", lambda p: self.disks(p)),
+                  mock.patch.object(state.saver, "lookInTrash", lambda: None)):
+            p.start()
+            self.addCleanup(p.stop)
+        warnings.clear()
+        opened.clear()
+        state.dismiss()
+        self.s = state.saver
+        self.s.back()
+        self.s.noCamera()
+        self.s.noConverted()
+        state.showPage.emit(3)
+        spin(0.4)
+
+    def tearDown(self):
+        self.wait()
+        self.s.back()
+        shutil.rmtree(self.dir, ignore_errors=True)
+        self.assertEqual([w for w in warnings if "propagateSizeHints" not in w], [])
+
+    def wait(self, limit=180):
+        end = time.monotonic() + limit
+        spin()
+        while state.worker and time.monotonic() < end:
+            spin(0.02)
+        self.assertIsNone(state.worker)
+        spin(0.4)
+
+    def begin(self):
+        click(button("EOS_DIGITAL"))
+        self.assertEqual(self.s.step, 1)
+        self.s.setPlace(str(self.dir))
+        spin(0.1)
+
+    def test_the_whole_trip(self):
+        with self.assertRaises(AssertionError):
+            button("root")                       # the system drive can't be chosen
+        self.begin()
+        self.assertIn("hub", self.s.sourceNote)
+        self.s.learn([str(self.sample)])
+        spin(0.1)
+        click(button("Start rescue"))
+        self.assertEqual(state.job, "rescue")
+        self.wait()
+        self.assertEqual(self.card.read_bytes(), self.bytes)
+        rows = self.s.found.rows
+        self.assertEqual(sorted(r["status"] for r in rows), ["good", "good", "partial", "rebuilt"])
+        self.assertEqual([r["group"] for r in rows], ["1", "1", "1", "2"])
+        self.assertEqual(self.s.title, "2 of 4 are back")
+        # It can't clear anything yet, and doesn't offer to.
+        with self.assertRaises(AssertionError):
+            button("Hold to clear")
+        self.assertFalse(self.s.clear)
+        click(button("Good part"))
+        self.assertIn("_part1_", opened[-1])
+        self.assertTrue(self.s.unheard)
+        click(button("Listen"))
+        self.assertTrue(opened[-1].endswith("_audio.wav"))
+        self.assertEqual(self.s.unheard, "")
+        second = self.dir / "second"
+        second.mkdir()
+        self.s.copyTo(str(self.dir))             # the same drive
+        self.wait()
+        self.assertIn("same drive", state.note)
+        self.s.copyTo(str(second))
+        self.wait()
+        self.assertTrue(self.s.safeTwice, state.note)
+        image = self.s.job.folder / "Work/card.img"
+        self.assertTrue(image.exists())
+        self.s.clear = True
+        spin(0.4)
+        hold = button("Hold to clear")
+        click(hold)                              # a click is not enough
+        spin(0.3)
+        self.assertTrue(image.exists())
+        QTest.mousePress(win, Qt.LeftButton, Qt.NoModifier, spot(hold))
+        spin(1.3)
+        QTest.mouseRelease(win, Qt.LeftButton, Qt.NoModifier, spot(hold))
+        self.wait()
+        self.assertFalse(image.exists())
+        self.assertTrue(all(p.exists() for p in self.s.job.files()))
+
+    def test_stop_and_go_on_after_a_restart(self):
+        self.begin()
+        real, n = os.pread, [0]
+        ino = self.card.stat().st_ino
+
+        def slow(fd, k, at):
+            if os.fstat(fd).st_ino == ino:
+                n[0] += 1
+                if n[0] == 3:
+                    self.s.job.stop()
+            return real(fd, k, at)
+        with mock.patch.object(os, "pread", slow), mock.patch.object(self.t.rescue, "BLOCK", 1 << 20):
+            click(button("Start rescue"))
+            self.wait()
+        self.assertIn("carries on", state.note)
+        folder = str(self.s.job.folder)
+        self.s.back()
+        self.s.openEarlier(folder)
+        spin(0.3)
+        away, self.drives = self.drives, self.drives[1:]
+        click(button("Go on"))
+        self.assertIn("Plug the card in", state.note)
+        self.drives = away
+        click(button("Go on"))
+        self.wait()
+        self.assertEqual(self.s.title, "2 of 4 are back")
+
+    def test_bad_places_and_folders(self):
+        self.disks = lambda p: {str(self.card)}
+        self.begin()
+        self.assertTrue(self.s.placeBad)
+        self.assertIn("on the drive you want to rescue", self.s.placeNote)
+        self.s.start()
+        self.assertEqual(self.s.step, 1)
+        self.s.back()
+        self.s.openEarlier(str(self.dir))
+        self.assertIn("isn't a rescue folder", state.note)
+
+    def test_fits_a_small_window(self):
+        self.begin()
+        self.s.learn([str(self.sample)])
+        click(button("Start rescue"))
+        self.wait()
+        old = win.width(), win.height()
+        win.setWidth(win.minimumWidth())
+        win.setHeight(win.minimumHeight())
+        spin(0.5)
+        for i in items():
+            if i.metaObject().indexOfSignal("clicked()") >= 0 and seen(i) and i.property("text"):
+                p = i.mapToScene(QPointF(0, 0))
+                self.assertGreaterEqual(p.x(), 0, i.property("text"))
+                self.assertLessEqual(p.x() + i.width(), win.width() + 1, i.property("text"))
+        win.setWidth(old[0])
+        win.setHeight(old[1])
+        spin(0.3)
 
 
 if __name__ == "__main__":

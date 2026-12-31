@@ -316,6 +316,69 @@ class LastNight(Base):
         self.broken_encoder(shorten)
         self.assertCaught("frames")
 
+    def pair(self, codec_args, picture="testsrc2=s=320x180:r=60:d=2", sound=None, name="s.mp4"):
+        """A clip made straight from ffmpeg sources, for verify()."""
+        out = self.dir / name
+        subprocess.run(FF + ["-f", "lavfi", "-i", picture] + (["-f", "lavfi", "-i", sound, "-c:a", "aac", "-b:a", "192k"]
+                             if sound else []) + codec_args + ["-pix_fmt", "yuv420p", "-shortest", out], check=True)
+        return out
+
+    def refused(self, src, dst, word):
+        n = int(core.video_stream(core.probe(dst))["nb_frames"])
+        with self.assertRaisesRegex(Problem, word):
+            self.p.verify(src, dst, core.probe(src), n, [])
+
+    H264 = ["-c:v", "libx264", "-preset", "ultrafast"]
+    HEVC = ["-c:v", "libx265", "-preset", "ultrafast", "-x265-params", "log-level=none:crf=8", "-tag:v", "hvc1"]
+
+    def test_a_single_missing_frame(self):
+        """At the start, in the middle or at the end, also where nothing in the picture moves."""
+        for picture in ("testsrc2=s=320x180:r=60:d=2", "color=blue:s=320x180:r=60:d=2"):
+            src = self.pair(self.H264, picture, name="long.mp4")
+            for lost in ("eq(n,0)", "eq(n,60)", "eq(n,119)", "gte(n,118)"):
+                with self.subTest(picture=picture, lost=lost):
+                    dst = self.dir / "short.mp4"
+                    subprocess.run(FF + ["-i", src, "-vf", f"select='not({lost})',setpts=N/60/TB", "-r", "60",
+                                         *self.HEVC, dst], check=True)
+                    self.refused(src, dst, "frames")
+
+    def test_sound_wrong_in_one_channel_or_only_in_the_treble(self):
+        a = lambda left, right: f"aevalsrc='{left}|{right}':d=2:s=48000"
+        tone, other = "0.3*sin(440*2*PI*t)", "0.29*sin(440*2*PI*t)"
+        for why, old, new, word in (
+                ("treble gone", "sine=f=10000:d=2:r=48000", "anullsrc=cl=mono:r=48000:d=2", "treble"),
+                ("swapped", a(tone, "0"), a("0", tone), "sound is different"),
+                ("one channel dead", a(tone, other), a(tone, "0"), "channel 2"),
+                ("opposite sign", a(tone, other), a(tone, "-" + other), "channel 2"),
+                ("mono", a(tone, other), "sine=f=440:d=2:r=48000", "1 channels instead of 2")):
+            with self.subTest(why):
+                src = self.pair(self.H264, sound=old, name="old.mp4")
+                dst = self.pair(self.HEVC, sound=new, name="new.mp4")
+                self.refused(src, dst, word)
+
+    def test_difficult_but_good_sound_passes(self):
+        n = lambda c, a, s: f"anoisesrc=c={c}:d=3:r=48000:a={a}:seed={s}"
+        six = ";".join(n("pink" if i != 3 else "brown", .5, i) + f"[c{i}]" for i in range(6))
+        for why, graph in (
+                ("loud white noise", f"{n('white', .9, 1)}[a];{n('white', .9, 2)}[b];[a][b]amerge"),
+                ("one faint channel", f"{n('pink', .8, 1)}[a];{n('pink', .01, 2)}[b];[a][b]amerge"),
+                ("one empty channel", f"{n('pink', .8, 1)},pan=stereo|c0=c0|c1=0*c0"),
+                ("bass and faint hiss", f"sine=f=60:d=3:r=48000,volume=12dB[a];{n('white', .004, 1)}[b];[a][b]amix=normalize=0"),
+                ("silence", "anullsrc=cl=stereo:r=48000:d=3"),
+                ("telephone", "anoisesrc=c=pink:d=3:r=8000:a=0.5"),
+                ("5.1", six + ";" + "".join(f"[c{i}]" for i in range(6)) + "amerge=6,aformat=channel_layouts=5.1")):
+            for codec, ext in (("pcm_s16le", "mov"), ("aac", "mp4")):
+                with self.subTest(why, codec=codec):
+                    src = self.dir / f"x.{ext}"
+                    subprocess.run(FF + ["-f", "lavfi", "-i", "color=gray:s=320x180:r=25:d=3", "-filter_complex", graph + "[o]",
+                                         "-map", "0:v", "-map", "[o]", *self.H264, "-pix_fmt", "yuv420p", "-c:a", codec,
+                                         "-shortest", src], check=True)
+                    self.p.converted.mkdir(exist_ok=True)
+                    dst, info = self.p.part("x.mov"), core.probe(src)
+                    frames = self.p._encode(src, dst, info, Settings(**FAST), ["-t", "2.9"])
+                    self.p.verify(src, dst, info, frames, ["-t", "2.9"])
+                    self.p.verify(src, dst, info, frames, ["-t", "2.9"], plant_fault=True)
+
     def test_bad_encoder_is_caught_by_the_sample_before_the_batch(self):
         self.broken_encoder(self.replace_picture("negate"))
         self.p.scan()
@@ -327,7 +390,7 @@ class LastNight(Base):
     def test_a_check_that_sees_nothing_is_refused(self):
         """If a future ffmpeg makes the comparison blind, nothing may be converted."""
         self.p.scan()
-        for name, blind in (("compare_sound", lambda folder, track: None),
+        for name, blind in (("sound_faults", lambda folder, track: []),
                             ("read_metrics", lambda f, real=core.read_metrics: {**real(f), "bad": []})):
             real = getattr(core, name)
             setattr(core, name, blind)
@@ -729,6 +792,79 @@ class Niche(Base):
                 Project(self.dir)
         self.assertOriginalsIntact()
 
+    def test_a_folder_from_someone_else(self):
+        """state.json and links prepared by another person must not reach anything outside."""
+        self.convert()
+        home = self.dir
+        outside = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, outside, True)
+        mine = outside / "mine.h265part.mp4"
+        mine.write_text("mine")
+        st, good = mine.stat(), self.p.state_path.read_text()
+        up = os.path.relpath(outside, self.p.converted)
+        for status in ("verified", "replacing", "replaced"):
+            for rel in (f"{up}/mine.mp4", str(outside / "mine.mp4"), f"a/../{up}/mine.mp4", "_h265 old/x.mp4", "", ".",
+                        "a//b.mp4", "x.txt"):
+                self.p.state_path.write_text(json.dumps({"version": 1, "files": {rel: {
+                    "src_size": st.st_size, "src_mtime_ns": st.st_mtime_ns, "out_size": 4, "sha256": "0" * 64,
+                    "status": status, "detail": ""}}}))
+                with self.assertRaisesRegex(Problem, "outside this folder", msg=rel):
+                    Project(home)
+        self.p.state_path.write_text(good)
+        victim = outside / "victim"
+        for name in ("state.json.new", "h265.log", ".lock"):
+            victim.write_text("mine")
+            link = self.p.converted / name
+            link.unlink(missing_ok=True)
+            link.symlink_to(victim)
+            with self.assertRaisesRegex(Problem, "isn't a normal file"):
+                p = Project(home)
+                p.scan()
+                p.replace([self.a.name])
+            self.assertEqual(victim.read_text(), "mine", name)
+            link.unlink()
+        # a folder inside "_h265 new" or "_h265 old" that leads away
+        p = Project(home)
+        p.scan()
+        (home / "sub").mkdir(exist_ok=True)
+        shutil.copy(self.a, home / "sub" / "z.mp4")
+        for own in (p.converted, p.originals):
+            own.mkdir(exist_ok=True)
+            if (own / "sub").exists():
+                continue
+            (own / "sub").symlink_to(outside)
+        before = sorted(x.name for x in outside.iterdir())
+        p.scan()
+        p.run(Settings(**FAST), tested=True)
+        p.replace([f"sub{os.sep}z.mp4"])
+        self.assertEqual(sorted(x.name for x in outside.iterdir()), before)
+        self.assertEqual(mine.read_text(), "mine")
+
+    def test_names_that_talk_to_the_terminal(self):
+        self.assertEqual(core.printable("a\x1b[2Jb\nc\x9b\u202ed"), "a?[2Jb?c??d")
+
+    def test_rename_that_loses_a_race(self):
+        """No safe rename, and another program is quicker: its file stays, and so does ours."""
+        a, b, real = self.dir / "from", self.dir / "to", core.ctypes.CDLL
+        a.write_text("ours")
+
+        class Old:
+            def __init__(self, *x, **k):
+                pass
+
+            def renameat2(self, *x):
+                b.write_text("theirs")
+                core.ctypes.set_errno(core.errno.EINVAL)
+                return -1
+        core.ctypes.CDLL = Old
+        try:
+            with self.assertRaises(OSError):
+                core.move_no_overwrite(a, b)
+        finally:
+            core.ctypes.CDLL = real
+        self.assertEqual((a.read_text(), b.read_text()), ("ours", "theirs"))
+        a.unlink(), b.unlink()
+
     def test_skipped_for_size_can_be_retried(self):
         noise = ["-f", "lavfi", "-i", "testsrc2=s=640x360:r=25:d=2", "-vf", "noise=alls=70:allf=t", "-c:v",
                  "libx264", "-b:v", "300k", "-pix_fmt", "yuv420p"]
@@ -925,7 +1061,14 @@ class NeverDeletes(unittest.TestCase):
         """Fails if anyone adds a delete, or a move that can overwrite, elsewhere."""
         here = Path(core.__file__).parent
         banned = {"unlink", "remove", "rmtree", "rmdir", "removedirs", "truncate", "move"}
-        for name in ("core.py", "window.py"):
+        # tidy.erase has its own conditions and tests, see test_rescue.py.
+        may = {"core.py": {("discard_own_file", "unlink"), ("rename_new", "os.rename"), ("_save_state", "os.replace")},
+               "tidy.py": {("erase", "unlink")},
+               "rescue.py": {("save", "os.replace"), ("report", "os.replace")},
+               "sample.py": {("keep", "os.replace")}}
+        names = sorted(p.name for p in here.glob("*.py"))
+        self.assertIn("tidy.py", names)
+        for name in names:
             tree = ast.parse((here / name).read_text("utf-8"))
             found = []
             for fn in [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)]:
@@ -935,9 +1078,7 @@ class NeverDeletes(unittest.TestCase):
                             found.append((fn.name, c.func.attr))
                         if c.func.attr in ("rename", "replace") and getattr(c.func.value, "id", "") == "os":
                             found.append((fn.name, "os." + c.func.attr))
-            allowed = {("discard_own_file", "unlink"), ("rename_new", "os.rename"),
-                       ("_save_state", "os.replace")} if name == "core.py" else set()
-            self.assertEqual(set(found), allowed, name)
+            self.assertEqual(set(found), may.get(name, set()), name)
 
     def test_refuses_anything_that_isnt_its_own(self):
         with tempfile.TemporaryDirectory() as d:

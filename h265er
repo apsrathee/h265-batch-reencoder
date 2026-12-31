@@ -2,6 +2,7 @@
 """h265er          opens the window
 h265er FOLDER   opens the window on a folder
 h265er convert | list | swap | undo | check FOLDER   works in the terminal (see --help)
+h265er rescue   brings back deleted videos (see h265er rescue --help)
 """
 import sys
 from pathlib import Path
@@ -12,6 +13,9 @@ import core
 if __name__ == "__main__":
     args = sys.argv[1:]
     # To open a folder that is really called "check", write ./check
+    if args and args[0] == "rescue":
+        import rescue
+        sys.exit(rescue.main(args[1:]))
     if args and (args[0] in core.COMMANDS or args[0].startswith("-")):
         sys.exit(core.main())
     import window

@@ -2,6 +2,34 @@
 
 All notable changes to this script are documented here.
 
+## [6.1] — Rescue
+
+### Added
+- A Rescue page and `h265er rescue`: brings back deleted MP4 and MOV videos from
+  cards, USB drives and disks (exFAT, FAT, NTFS, or no file list at all).
+- Copies the card once, read-only, and can carry on after a stop or a pulled plug.
+- Joins clips that were stored in pieces.
+- Saves every good stretch of a damaged video, without re-encoding, and its sound
+  separately. Takes the sound from a converted copy if that is better.
+- Learns from a sample clip, and remembers cameras.
+- Experimental: writes a new index for a clip that lost its own.
+- A second copy on another drive, compared byte by byte. Only then can the copy
+  of the card be cleared, with a tick and a held button.
+- The converter now notes a checksum of every original, so a rescued file can be
+  proven identical.
+- Tests: `tests/test_rescue.py`.
+
+### Fixed
+These were in 6.0 as well, so please update.
+- One or two frames missing from a converted video could pass as Good.
+- Sound was compared as mono below 4 kHz. A dead or swapped channel, or missing
+  treble, could pass as Good. Each channel is now compared, and the treble too.
+- A `state.json` or a link prepared by someone else could make h265er move or
+  overwrite files outside the chosen folder.
+- On drives without a safe rename (NFS, ntfs-3g), a file that another program
+  created at the same moment could be overwritten.
+- File names can no longer send control codes to the terminal.
+
 ## [6.0] — h265er
 
 A complete rework of `h265_batch.sh`, under a new name.
