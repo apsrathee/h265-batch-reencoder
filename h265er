@@ -1,0 +1,18 @@
+#!/usr/bin/env python3
+"""h265er          opens the window
+h265er FOLDER   opens the window on a folder
+h265er convert | list | swap | undo | check FOLDER   works in the terminal (see --help)
+"""
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent / "app"))
+import core
+
+if __name__ == "__main__":
+    args = sys.argv[1:]
+    # To open a folder that is really called "check", write ./check
+    if args and (args[0] in core.COMMANDS or args[0].startswith("-")):
+        sys.exit(core.main())
+    import window
+    sys.exit(window.main(args))

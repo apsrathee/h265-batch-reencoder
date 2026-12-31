@@ -1,0 +1,7 @@
+__pycache__/
+*.log
+*.h265part.mp4
+_h265 new/
+_h265 old/
+.DS_Store
+Thumbs.db

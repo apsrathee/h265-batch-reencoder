@@ -2,6 +2,77 @@
 
 All notable changes to this script are documented here.
 
+## [6.0] — h265er
+
+A complete rework of `h265_batch.sh`, under a new name.
+
+### Changed
+- One command, `h265er`, for the window and the terminal. `h265_batch.sh` is gone.
+- A new window in Qt Quick: film strip, wipe comparison, hold to swap, drag and
+  drop, find, light and dark mode, full keyboard use.
+- Shorter words. Folders are `_h265 new` and `_h265 old`. Folders made by 5.x
+  keep working under their old names.
+
+### Fixed
+- A file name that is too long, or a write error, ended the whole batch.
+- A file with "[error]" in its name was reported as damaged.
+- A full drive marked files as failed. It now stops and says so.
+- After a drive was unplugged, the batch went on and left a folder at the
+  empty mount point.
+- "Wouldn't get smaller" was final. "Retry failed" now tries those again, since
+  the other encoder may manage it.
+- Damaged records are refused with a clear message.
+
+## [5.1] — Loopholes closed
+
+Found by trying to break 5.0. None of them could delete an original.
+
+### Fixed
+- Sound was only compared by loudness, so garbled or out-of-sync sound could pass.
+- A dark scene turned black, a wrong aspect ratio and a wrong speed could pass.
+- A new video with the same name as one replaced earlier was shown as "Replaced".
+- Lost records plus a reused name could block the whole folder.
+- An undo that hit a name clash took the converted file away and left a gap.
+- One unreadable name or vanished file ended the whole batch.
+- Ctrl+C at the wrong instant could lock the program up.
+- ffmpeg kept running if the program was killed.
+
+### Added
+- The check tests itself before each batch, with planted faults.
+- Stops an encoder that makes no progress for 15 minutes.
+- Stops a conversion once it is no smaller than the original.
+- Keeps the computer awake while it works.
+- Pauses for a hot drive during a library check too.
+- The kernel itself now refuses any move that would overwrite a file.
+
+## [5.0] — Never deletes an original
+
+On 30 Dec 2026, v4 converted 36 clips with `hevc_vaapi`, accepted all 36 broken
+results and deleted the originals. Its check only looked at codec and length.
+
+### Changed
+- **Breaking:** originals are never deleted. Converted files go into
+  `_h265 converted`. Replacing is a separate step that moves originals to
+  `_h265 originals` and can be undone.
+- Every frame is compared with the original. Any decode error is a failure.
+- The encoder is tested on real footage first, with a time and size estimate.
+- No automatic switch from GPU to CPU. It stops and tells you.
+- Stops after two failed files in a row.
+- The engine is now Python (`h265_core.py`). `h265_batch.sh` takes the same
+  arguments as before and calls it.
+- The drive is found automatically. If its health can't be read, it warns and
+  carries on instead of refusing to start.
+- All sound tracks are kept, not only the first.
+- Files that would lose something (HDR, subtitles, ...) are left alone.
+
+### Added
+- A window: `h265_gui.py`.
+- A read-only check for damaged files in an existing library.
+- Tests: `test_h265.py`.
+
+### Fixed
+- After Ctrl+C the lock could stay held for up to 15 seconds.
+
 ## [2.1] — Thermal pause/resume
 
 ### Changed
