@@ -5,6 +5,7 @@ Needs PySide6: sudo dnf install python3-pyside6
 from __future__ import annotations
 
 import configparser
+import json
 import os
 import signal
 import sys
@@ -29,6 +30,7 @@ from core import CPU, GPU, Problem, Project, Settings, Stop, human, human_time
 from rescue_window import CardMap, Saver
 
 HERE = Path(__file__).resolve().parent
+REPO = "https://github.com/apsrathee/h265-batch-reencoder"
 ORDER = {"attention": 0, "failed": 1, "working": 2, "pending": 2, "verified": 3, "replaced": 4,
          "skipped": 5, "hevc": 6}
 
@@ -185,6 +187,8 @@ class App(QObject):
                        note="", noteKind="", noteAction="", drive="", hot=False, filter="", clips=[],
                        checkFolder="", checkSum="")
         self._tests: dict[str, dict] = {}
+        self.prefs = QSettings("h265er", "h265er")
+        self.likes = {name: self._like(name) for name in self.LIKES}
         self._encoder, self._minutes, self._retry, self._all = GPU, 0, False, False
         self.closing = False
         self.saver = Saver(self, Rows)
@@ -240,14 +244,49 @@ class App(QObject):
     def version(self):
         return core.VERSION
 
-    @Property(str, constant=True)
-    def theme(self):
-        """H265ER_THEME=light or dark overrides the system setting."""
-        return os.environ.get("H265ER_THEME", "")
+    # What the settings sheet changes. All of it is remembered.
+    LIKES = {"theme": "", "glass": True, "animate": True}
 
-    @Property(float, constant=True)
+    def _like(self, name):
+        usual = self.LIKES[name]
+        value = str(self.prefs.value(name, usual)).lower()     # the file holds only text
+        if isinstance(usual, bool):
+            return value == "true" if value in ("true", "false") else usual
+        return value if value in ("light", "dark") else usual
+
+    def _liked(name, kind, signal=settingsChanged):
+        def setter(self, value):
+            if self.likes[name] != value:
+                self.likes[name] = value
+                self.prefs.setValue(name, value)
+                self.settingsChanged.emit()
+        return Property(kind, lambda self: self.likes[name], setter, notify=signal)
+
+    @Property(str, notify=settingsChanged)
+    def theme(self):
+        """light, dark, or empty to follow the system. H265ER_THEME overrides it."""
+        return os.environ.get("H265ER_THEME") or self.likes["theme"]
+
+    themeChoice = _liked("theme", str)
+    glass = _liked("glass", bool)
+    animate = _liked("animate", bool)
+
+    @Property(bool, constant=True)
+    def themeLocked(self):
+        return bool(os.environ.get("H265ER_THEME"))
+
+    @Property(bool, constant=True)
+    def systemStill(self):
+        return motion_factor() == 0
+
+    @Property(float, notify=settingsChanged)
     def motion(self):
-        return motion_factor()
+        return motion_factor() if self.likes["animate"] else 0.0
+
+    @Slot(str)
+    def openPage(self, which):
+        """The project's own pages on GitHub, in the browser."""
+        QDesktopServices.openUrl(QUrl(REPO + {"issues": "/issues", "news": "/blob/main/CHANGELOG.md"}.get(which, "")))
 
     @Property(str, notify=changed)
     def folder(self):
@@ -412,9 +451,8 @@ class App(QObject):
 
     @Slot()
     def pickFolder(self):
-        prefs = QSettings("h265er", "h265er")
         path = QFileDialog.getExistingDirectory(None, "Folder with videos",
-                                                prefs.value("folder", str(Path.home())))
+                                                self.prefs.value("folder", str(Path.home())))
         if path:
             self.openFolder(path)
 
@@ -436,10 +474,35 @@ class App(QObject):
             self.say(str(e), "bad")
             return
         self.project = project
-        QSettings("h265er", "h265er").setValue("folder", str(project.root))
+        self.prefs.setValue("folder", str(project.root))
+        recent = [str(project.root)] + [f for f in self._recent() if f != str(project.root)]
+        self.prefs.setValue("recent", json.dumps(recent[:4]))
         self.played.clear()
         self.review.fill([])
         self.rescan()
+
+    def _recent(self):
+        try:
+            return [f for f in json.loads(self.prefs.value("recent", "[]")) if isinstance(f, str)]
+        except (TypeError, ValueError):
+            return []
+
+    @Property("QVariant", notify=changed)
+    def recent(self):
+        """The last folders that still exist: [{path, name}]"""
+        return [{"path": f, "name": Path(f).name or f} for f in self._recent() if os.path.isdir(f)]
+
+    @Slot()
+    def closeFolder(self):
+        """Back to the start. Nothing in the folder changes."""
+        if self.worker or not self.project:
+            return
+        self.project, self._tests = None, {}
+        self.row_of = {}
+        self.played.clear()
+        self.files.fill([])
+        self.review.fill([])
+        self.set(clips=[], drive="", hot=False, note="", filter="")
 
     @Slot()
     def rescan(self, note=""):
@@ -663,6 +726,13 @@ class App(QObject):
     # ------------------------------------------------------------ check
 
     @Slot()
+    def closeCheck(self):
+        """Clears the results of the last check from the window. Files aren't touched."""
+        if self._d["job"] != "check":
+            self.checked.fill([])
+            self.set(checkFolder="", checkSum="")
+
+    @Slot()
     def pickCheck(self):
         path = QFileDialog.getExistingDirectory(None, "Folder to check", self.folder or str(Path.home()))
         if path:
@@ -707,7 +777,7 @@ def build(args=()):
     engine.rootContext().setContextProperty("Rescue", state.saver)
     engine.load(QUrl.fromLocalFile(str(HERE / "ui" / "Main.qml")))
     if not engine.rootObjects():
-        sys.exit("The window couldn't be loaded. Qt Quick may be missing: "
+        sys.exit("The window couldn't be loaded. It needs Qt Quick 6.7 or newer: "
                  "sudo dnf install qt6-qtdeclarative")
     state.quitNow.connect(app.quit)
     if args:

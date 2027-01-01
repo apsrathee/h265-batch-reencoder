@@ -25,7 +25,7 @@ git clone https://github.com/apsrathee/h265-batch-reencoder.git ~/h265er
 
 That adds **h265er** to the menu and the terminal. `install.sh --remove` takes both away again.
 
-You need Python 3.10 or newer, and ffmpeg 5.1 or newer with `libx265` and, for the GPU, `hevc_vaapi`.
+You need Python 3.10 or newer, Qt 6.7 or newer for the window, and ffmpeg 5.1 or newer with `libx265` and, for the GPU, `hevc_vaapi`.
 
 **Optional, one time:** let it read the drive's temperature, so it can pause a hot drive and refuse a failing one.
 
@@ -51,7 +51,7 @@ sudo chmod 440 /etc/sudoers.d/smartctl-nopasswd
 | Failed | Didn't match. The new file was thrown away |
 | Skipped | Left alone, with the reason next to it |
 
-Shortcuts: `Ctrl+1` to `Ctrl+4` pages, `Ctrl+O` open, `Ctrl+F` find, `F5` look again. In Review, `Space` ticks and `Enter` plays. It follows your system's light or dark mode and its animation setting. `H265ER_THEME=light` or `dark` overrides the mode.
+Shortcuts: `Ctrl+1` to `Ctrl+4` pages, `Ctrl+O` open, `Ctrl+F` find, `F5` look again, `Alt+Left` back, `Ctrl+,` settings. In Review, `Space` ticks and `Enter` plays. It follows your system's light or dark mode and its animation setting, unless you choose otherwise in Settings. `H265ER_THEME=light` or `dark` overrides the mode.
 
 ### Terminal
 
@@ -250,6 +250,7 @@ The tests break files on purpose, cut the power halfway through a swap, and clic
 | 5.1 | 31 Dec 2026 | Tried to break it on purpose. Garbled sound, black dark scenes and reused names had still slipped through |
 | 6.0 | 31 Dec 2026 | Renamed h265er. New window, simpler words, one command |
 | 6.1 | 1 Jan 2027 | Rescue, for the videos that were already gone. A second AI reviewed the code before release: one lost frame and a dead sound channel could still pass as Good, and a prepared folder could reach files outside it. Fixed |
+| 6.2 | 1 Jan 2027 | New look: frosted glass, settings, a back button. The converter and the rescue are unchanged |
 
 What the mistake taught, and where it went:
 

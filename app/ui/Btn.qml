@@ -8,6 +8,7 @@ AbstractButton {
     property string kind
     property string glyph
     property string tip
+    property bool solid: false                   // lies on a sheet, not on glass
     readonly property bool main: kind === "main"
 
     implicitHeight: 38
@@ -36,8 +37,8 @@ AbstractButton {
 
     background: Rectangle {
         radius: Theme.radius
-        color: root.main ? (root.hovered ? Qt.lighter(Theme.action, 1.08) : Theme.action)
-             : root.hovered ? Theme.line : root.kind === "icon" ? "transparent" : Theme.raised
+        color: root.main ? (root.hovered ? Qt.lighter(Theme.action, 1.07) : Theme.action)
+             : root.hovered ? Theme.lift : root.kind === "icon" ? "transparent" : root.solid ? Theme.raised : Theme.well
         Behavior on color { ColorAnimation { duration: Theme.quick } }
         Ring { on: root.visualFocus }
     }

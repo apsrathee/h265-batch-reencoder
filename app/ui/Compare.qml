@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Controls.Basic
+import QtQuick.Effects
 import "."
 
 // Original on the left, new on the right. Drag the line, or use the arrow keys.
@@ -23,31 +24,37 @@ Item {
         width: fit * 16; height: fit * 9
         clip: true
         activeFocusOnTab: true
+        layer.enabled: Theme.gpu                 // round corners
+        layer.effect: MultiEffect { maskEnabled: true; maskSource: corners; maskThresholdMin: 0.5; maskSpreadAtMin: 1 }
         Accessible.role: Accessible.Slider
         Accessible.name: "Compare original and new"
         Keys.onLeftPressed: root.split = Math.max(0, root.split - 0.05)
         Keys.onRightPressed: root.split = Math.min(1, root.split + 0.05)
 
-        Item {      // new, underneath
-            anchors.fill: parent; clip: true
-            Image {
-                source: root.source; cache: false; asynchronous: true
-                width: stage.width * 3; height: stage.height * 2
-                x: -root.moment * stage.width; y: -stage.height
+        Item {
+            id: views
+            anchors.fill: parent
+            Item {      // new, underneath
+                anchors.fill: parent; clip: true
+                Image {
+                    source: root.source; cache: false; asynchronous: true
+                    width: stage.width * 3; height: stage.height * 2
+                    x: -root.moment * stage.width; y: -stage.height
+                }
+            }
+            Item {      // original, cut off at the line
+                width: stage.width * root.split; height: stage.height; clip: true
+                Image {
+                    source: root.source; cache: false; asynchronous: true
+                    width: stage.width * 3; height: stage.height * 2
+                    x: -root.moment * stage.width; y: 0
+                }
             }
         }
-        Item {      // original, cut off at the line
-            width: stage.width * root.split; height: stage.height; clip: true
-            Image {
-                source: root.source; cache: false; asynchronous: true
-                width: stage.width * 3; height: stage.height * 2
-                x: -root.moment * stage.width; y: 0
-            }
-        }
-        component Tag: Rectangle {
+        component Tag: Item {
             property alias text: t.text
-            width: t.implicitWidth + 20; height: 28; radius: 6
-            color: Qt.hsla(Theme.hue, 0.6, 0.08, 0.82)
+            width: t.implicitWidth + 24; height: 30
+            Glass { anchors.fill: parent; behind: views; radius: 10; colour: Qt.hsla(Theme.hue, 0.6, 0.08, 1); tint: 0.62; shade: 0; follow: [parent.x, stage.width] }
             Label { id: t; anchors.centerIn: parent; font.pixelSize: Theme.small; font.weight: Theme.bold; color: "#eef6f8" }
         }
         Tag { text: "Original"; x: 10; y: 10; opacity: root.split > 0.2 ? 1 : 0; Behavior on opacity { NumberAnimation { duration: Theme.quick } } }
@@ -83,6 +90,7 @@ Item {
         }
         Rectangle { anchors.fill: parent; color: "transparent"; border.width: 2; border.color: Theme.ring; visible: stage.activeFocus }
     }
+    Rectangle { id: corners; width: stage.width; height: stage.height; radius: Theme.sheet; visible: false; layer.enabled: Theme.gpu }
     Label {
         visible: !root.ready
         width: parent.width

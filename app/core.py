@@ -39,7 +39,7 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from statistics import median
 
-VERSION = "6.1"
+VERSION = "6.2"
 CONVERTED = "_h265 new"
 ORIGINALS = "_h265 old"
 # Names used by version 5. A folder that already has them keeps them.

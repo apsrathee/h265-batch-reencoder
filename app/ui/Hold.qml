@@ -30,12 +30,12 @@ AbstractButton {
     NumberAnimation { id: back; target: root; property: "held"; to: 0; duration: Theme.slow }
 
     background: Rectangle {
-        radius: Theme.radius
+        radius: root.height > 40 ? 12 : Theme.radius
         color: Theme.action
         clip: true
         Rectangle {
             height: parent.height; width: parent.width * root.held
-            radius: Theme.radius
+            radius: parent.radius
             color: Qt.hsla(0.11, 0.85, 0.46, 1)
         }
         Ring { on: root.visualFocus }

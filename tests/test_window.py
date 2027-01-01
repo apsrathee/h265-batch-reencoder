@@ -32,7 +32,9 @@ app, engine, state = window.build()
 win = engine.rootObjects()[0]
 real_encode = core.Project._encode
 opened = []
-window.QDesktopServices.openUrl = staticmethod(lambda url: opened.append(url.toLocalFile()) or True)
+links = []
+window.QDesktopServices.openUrl = staticmethod(
+    lambda url: (opened.append(url.toLocalFile()) if url.isLocalFile() else links.append(url.toString())) or True)
 
 
 def encode(p, src, dst, info, s, cut, on_time=None):
@@ -66,8 +68,9 @@ def seen(i):
 def button(text):
     found = [i for i in items() if i.property("text") == text
              and i.metaObject().indexOfSignal("clicked()") >= 0 and seen(i)]
+    found.sort(key=lambda i: i.property("badge") is None)       # the tabs share some words
     if found:
-        return found[-1]             # the tabs come first and share some words
+        return found[-1]
     raise AssertionError(f"no button '{text}'; there are " + str(sorted({
         str(i.property("text")) for i in items()
         if i.metaObject().indexOfSignal("clicked()") >= 0 and seen(i)})))
@@ -398,8 +401,126 @@ class Window(unittest.TestCase):
         state.rescan()
         self.wait()
 
+    def test_back(self):
+        state.closeFolder()
+        spin()
+        with self.assertRaises(AssertionError):
+            self.back()                              # nowhere to go from the start
+        self.convert()
+        state.showPage.emit(1)
+        spin(0.4)
+        self.back()                                  # Review belongs to Convert
+        self.assertEqual(state.folder, str(self.dir))
+        self.back()
+        self.assertEqual(state.folder, "")
+        self.assertEqual((state.files.count, state.review.count, state.clips), (0, 0, []))
+        self.assertEqual(state.recent[0]["path"], str(self.dir))
+        self.intact()
+        state.openFolder(state.recent[0]["path"])
+        state.closeFolder()                          # not while something is running
+        self.assertEqual(state.folder, str(self.dir))
+        self.wait()
+        self.assertEqual(state.review.count, 3)
+        QTest.keyClick(win, Qt.Key_Left, Qt.AltModifier)
+        spin()
+        self.assertEqual(state.folder, "")
+        state.check(str(self.dir))
+        state.showPage.emit(2)
+        self.wait()
+        self.back()
+        self.assertEqual((state.checkFolder, state.checkSum), ("", ""))
+
+    def back(self):
+        found = [i for i in items() if i.property("glyph") == "back" and seen(i)]
+        self.assertTrue(found, "no back button")
+        click(found[0])
+        spin(0.4)
+
+    def test_settings(self):
+        from PySide6.QtCore import QSettings
+        spin(1.5)                                    # the opening animation is over
+        click(next(i for i in items() if i.property("glyph") == "settings"))
+        spin(0.4)
+        page = win.color()
+        click(button("Light"))
+        spin(0.1)
+        self.assertEqual(state.theme, "light")
+        self.assertGreater(win.color().lightnessF(), 0.7)
+        click(button("Dark"))
+        spin(0.1)
+        self.assertLess(win.color().lightnessF(), 0.3)
+        self.assertEqual(QSettings("h265er", "h265er").value("theme"), "dark")
+        again = window.App()                         # the next start
+        self.assertEqual(again.theme, "dark")
+        with mock.patch.dict(os.environ, H265ER_THEME="light"):
+            self.assertEqual(state.theme, "light")
+        click(button("System"))
+        spin(0.1)
+        self.assertEqual(win.color(), page)
+        self.assertEqual(self.sweep(), 1)            # the name on the start screen stays
+        state.animate = False
+        self.assertEqual(state.motion, 0)
+        self.assertFalse(window.App().animate)
+        state.animate = True
+        for text, end in (("Open on GitHub", "h265-batch-reencoder"), ("What's new", "CHANGELOG.md"),
+                          ("Report a problem", "/issues")):
+            links.clear()
+            click(button(text))
+            self.assertTrue(links and links[0].startswith("https://github.com/apsrathee/") and links[0].endswith(end))
+        QTest.keyClick(win, Qt.Key_Escape)
+        spin(0.4)
+        with self.assertRaises(AssertionError):
+            button("Open on GitHub")
+
+    def sweep(self):
+        spin(0.3)
+        return next(i for i in items() if i.property("sweep") is not None).property("sweep")
+
+    def test_odd_settings_file(self):
+        prefs = window.QSettings("h265er", "h265er")
+        for name, bad in (("theme", "purple"), ("glass", "maybe"), ("recent", '{"a": 1'), ("animate", "")):
+            prefs.setValue(name, bad)
+        odd = window.App()
+        self.assertEqual((odd.theme, odd.glass, odd.animate, odd.recent), ("", True, True, []))
+        for bad in ("5", "null", '{"a": 1}', "[1, null]"):
+            prefs.setValue("recent", bad)
+            self.assertEqual(odd.recent, [])
+        for name in ("theme", "glass", "animate", "recent"):
+            prefs.remove(name)
+
+    def test_nothing_shows_around_the_glass(self):
+        """Half a line of text between the bar and the edge of the window looks broken."""
+        self.open()
+        state.project.items = {f"f{n}.MOV": core.Item(f"f{n}.MOV", 10 ** 9, 60) for n in range(80)}
+        state._refresh()
+        spin(0.2)
+        view = next(i for i in named("QQuickListView") or [i for i in items() if i.isVisible()
+                    and i.metaObject().className().startswith("QQuickListView")])
+        top = view.property("contentY")
+        for k in range(12):
+            view.setProperty("contentY", top + 300 + 7 * k)
+            spin(0.05)
+            shot = win.grabWindow()
+            ratio = shot.devicePixelRatio()
+            for y in (3, win.height() - 4):
+                row = {shot.pixelColor(int(x * ratio), int(y * ratio)).name() for x in range(30, win.width() - 40, 2)}
+                self.assertEqual(len(row), 1, f"something shows at {y}")
+        state.rescan()
+        self.wait()
+
+    def test_shaders_are_compiled(self):
+        for f in (HERE.parent / "app/ui/shaders").glob("*.frag"):
+            self.assertTrue(f.with_name(f.name + ".qsb").read_bytes(), f)
+
     def test_contrast(self):
         """Text has to be readable: WCAG AA, 4.5 to 1, in both themes."""
+        self.addCleanup(setattr, state, "themeChoice", "")
+        for theme in ("dark", "light"):
+            state.themeChoice = theme
+            with self.subTest(theme):
+                self.contrast()
+
+    def contrast(self):
         def light(c):
             v = [x / 12.92 if x <= 0.04045 else ((x + 0.055) / 1.055) ** 2.4
                  for x in (c.redF(), c.greenF(), c.blueF())]
@@ -415,6 +536,16 @@ class Window(unittest.TestCase):
             for bg in bgs:
                 a, b = sorted((light(t.property(fg)), light(t.property(bg))))
                 self.assertGreaterEqual((b + 0.05) / (a + 0.05), 4.5, f"{fg} on {bg}")
+        # On glass, with the brightest or darkest thing of the app right behind it.
+        from PySide6.QtGui import QColor
+        glass, tint = t.property("glass"), t.property("tint")
+        for bg in ("page", "panel", "block", "good", "action"):
+            c = t.property(bg)
+            mix = QColor.fromRgbF(*(x * (1 - tint) + y * tint for x, y in
+                                    zip((c.redF(), c.greenF(), c.blueF()), (glass.redF(), glass.greenF(), glass.blueF()))))
+            for fg in ("text", "soft", "good"):
+                a, b = sorted((light(t.property(fg)), light(mix)))
+                self.assertGreaterEqual((b + 0.05) / (a + 0.05), 4.5, f"{fg} on glass over {bg}")
 
 
 
@@ -457,6 +588,7 @@ class RescuePage(unittest.TestCase):
         warnings.clear()
         opened.clear()
         state.dismiss()
+        state.closeFolder()                      # its missing originals would be listed as lost
         self.s = state.saver
         self.s.back()
         self.s.noCamera()

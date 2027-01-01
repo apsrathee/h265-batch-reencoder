@@ -6,260 +6,195 @@ import "."
 
 Item {
     id: page
+    property Item stage                          // what dialogs and menus blur
+    property real over: 0                        // room the note takes above the dock
+    readonly property real side: Math.max(Theme.margin, (width - 1160) / 2)
+    readonly property real foot: App.folder ? dock.room : 0
+    property bool showLog: false
     signal compare(string rel, Item from)
-    function find() { finder.start() }
+    function find() { list.positionViewAtBeginning(); list.headerItem.find() }
 
     // ---------------------------------------------------------- no folder yet
     Item {
         anchors.fill: parent
         visible: !App.folder
         Lines {
+            id: lines
             anchors.fill: parent
             near: over.hovered
-            px: over.hovered ? over.point.position.x : width / 2
-            py: over.hovered ? over.point.position.y : height / 2
+            to: over.point.position
         }
         HoverHandler { id: over }
-        Rectangle {
-            anchors.fill: invite
-            anchors.margins: -28; anchors.leftMargin: -Theme.margin
-            color: Theme.page
-        }
-        Column {
+        Item {
             id: invite
-            anchors.verticalCenter: parent.verticalCenter
-            spacing: 18
-            Label { text: "Drop a folder of videos"; font.pixelSize: Theme.large; font.weight: Theme.bold }
-            Label { text: "MP4 and MOV. Originals are never deleted."; color: Theme.soft }
-            Btn { kind: "main"; text: "Choose folder"; height: 46; onClicked: App.pickFolder() }
+            anchors.horizontalCenter: parent.horizontalCenter
+            y: Math.min(parent.height * 0.56, parent.height - height - 28)
+            width: Math.max(420, words.implicitWidth + 64); height: words.implicitHeight + 56
+            Glass {
+                anchors.fill: parent; behind: lines; radius: 26; blur: 0.45
+                tint: Theme.dark ? 0.50 : 0.58
+                follow: [invite.x, invite.y]
+                light: Qt.point(over.point.position.x - invite.x, over.point.position.y - invite.y)
+                glow: over.hovered ? 1 : 0
+                Behavior on glow { NumberAnimation { duration: Theme.slow } }
+            }
+            Column {
+                id: words
+                anchors.centerIn: parent
+                spacing: 8
+                Label { anchors.horizontalCenter: parent.horizontalCenter; text: "Drop a folder of videos"; font.pixelSize: Theme.large; font.weight: Theme.bold }
+                Label { anchors.horizontalCenter: parent.horizontalCenter; text: "MP4 and MOV. Originals are never deleted."; color: Theme.soft }
+                Item { width: 1; height: 8 }
+                Btn { anchors.horizontalCenter: parent.horizontalCenter; kind: "main"; text: "Choose folder"; implicitHeight: 46; implicitWidth: 170; onClicked: App.pickFolder() }
+                Row {
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    visible: App.recent.length > 0
+                    topPadding: 8
+                    spacing: 6
+                    Repeater {
+                        model: App.recent.slice(0, 3)
+                        Btn {
+                            required property var modelData
+                            text: modelData.name.length > 22 ? modelData.name.slice(0, 20) + "…" : modelData.name
+                            tip: modelData.path
+                            Accessible.name: "Open " + modelData.name + " again"
+                            onClicked: App.openFolder(modelData.path)
+                        }
+                    }
+                }
+            }
         }
     }
 
     // ---------------------------------------------------------- a folder
-    ColumnLayout {
+    Item {
+        id: body
         anchors.fill: parent
         visible: App.folder
-        spacing: 0
+        ListView {
+            id: list
+            anchors.fill: parent
+            model: App.fileRows
+            activeFocusOnTab: true
+            boundsBehavior: Flickable.StopAtBounds
+            topMargin: Theme.top + 22
+            bottomMargin: dock.room + page.over + 14
+            onCountChanged: if (App.job === "scan") positionViewAtBeginning()
+            onContentYChanged: if (headerItem) headerItem.closeMenu()
+            ScrollBar.vertical: Bar { list: list }
+            Keys.onReturnPressed: if (currentItem && currentItem.picture) page.compare(currentItem.rel, currentItem)
 
-        RowLayout {
-            Layout.fillWidth: true
-            spacing: 4
-            Label {
-                Layout.fillWidth: true
-                text: App.folderName
-                font.pixelSize: Theme.large; font.weight: Theme.bold
-                elide: Text.ElideMiddle
-                HoverHandler { id: nameHover }
-                ToolTip.visible: nameHover.hovered; ToolTip.text: App.folder; ToolTip.delay: 500
-            }
-            Find { id: finder; onEdited: text => App.find(text) }
-            Btn { kind: "icon"; glyph: "folder"; tip: "Choose folder (Ctrl+O)"; enabled: !App.job; onClicked: App.pickFolder() }
-            Btn { kind: "icon"; glyph: "again"; tip: "Look again (F5)"; enabled: !App.job; onClicked: App.rescan() }
-            Btn {
-                id: optionsBtn
-                kind: "icon"; glyph: "options"; tip: options.opened ? "" : "Options"
-                onClicked: options.opened ? options.close() : options.open()
-                Popup {     // grows out of the button that opened it
-                    id: options
-                    y: parent.height + 6; x: parent.width - width
-                    padding: 18
-                    transformOrigin: Popup.TopRight
-                    closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutsideParent
-                    enter: Transition { ParallelAnimation {
-                        NumberAnimation { property: "scale"; from: 0.85; to: 1; duration: Theme.quick; easing.type: Theme.ease }
-                        NumberAnimation { property: "opacity"; from: 0; to: 1; duration: Theme.quick } } }
-                    exit: Transition { NumberAnimation { property: "opacity"; to: 0; duration: Theme.quick } }
-                    background: Item {
-                        // shadow in the same hue as the page, not grey
-                        Rectangle { anchors.fill: parent; anchors.margins: -5; anchors.topMargin: 0; radius: 16; color: Qt.hsla(Theme.hue, 0.7, 0.06, Theme.dark ? 0.35 : 0.10) }
-                        Rectangle { anchors.fill: parent; radius: 12; color: Theme.panel; border.width: 1; border.color: Theme.line }
+            header: Column {
+                id: head
+                function find() { finder.start() }
+                function closeMenu() { if (options.opened) options.close() }
+                width: ListView.view.width
+                leftPadding: page.side; rightPadding: page.side
+                spacing: 4
+                readonly property real inner: width - 2 * page.side
+                RowLayout {
+                    width: head.inner
+                    spacing: 2
+                    Label {
+                        Layout.fillWidth: true
+                        text: App.folderName
+                        font.pixelSize: Theme.large; font.weight: Theme.bold
+                        elide: Text.ElideMiddle
+                        HoverHandler { id: nameHover }
+                        ToolTip.visible: nameHover.hovered; ToolTip.text: App.folder; ToolTip.delay: 500
                     }
-                    contentItem: Column {
-                        spacing: 12
-                        enabled: !App.job
-                        Row {
-                            spacing: 10
-                            Label { text: "Stop after"; height: 34 }
-                            Repeater {
-                                model: [[0, "Never"], [60, "1 h"], [180, "3 h"], [360, "6 h"]]
-                                AbstractButton {
-                                    id: choice
-                                    required property var modelData
-                                    readonly property bool on: App.minutes === modelData[0]
-                                    height: 34; width: t.implicitWidth + 20
-                                    focusPolicy: Qt.StrongFocus
-                                    Keys.onReturnPressed: click()
-                                    Accessible.role: Accessible.RadioButton; Accessible.name: modelData[1]; Accessible.checked: on
-                                    onClicked: App.minutes = modelData[0]
-                                    background: Rectangle { radius: 6; color: choice.on ? Theme.action : choice.hovered ? Theme.raised : "transparent"; Ring { on: choice.visualFocus } }
-                                    contentItem: Label { id: t; horizontalAlignment: Text.AlignHCenter; text: choice.modelData[1]; color: choice.on ? Theme.onAction : Theme.text; font.weight: choice.on ? Theme.bold : 400 }
+                    Btn { kind: "icon"; glyph: "folder"; tip: "Choose folder (Ctrl+O)"; enabled: !App.job; onClicked: App.pickFolder() }
+                    Btn { kind: "icon"; glyph: "again"; tip: "Look again (F5)"; enabled: !App.job; onClicked: App.rescan() }
+                    Btn {
+                        id: optionsBtn
+                        kind: "icon"; glyph: "options"; tip: options.opened ? "" : "Options"
+                        onClicked: options.opened ? options.close() : options.open()
+                        Pop {
+                            id: options
+                            behind: page.stage
+                            contentItem: Column {
+                                spacing: 12
+                                Label { text: "Stop after"; font.weight: Theme.bold }
+                                Segments {
+                                    name: "Stop after"
+                                    enabled: !App.job
+                                    options: [[0, "Never"], [60, "1 h"], [180, "3 h"], [360, "6 h"]]
+                                    value: App.minutes
+                                    onChosen: v => App.minutes = v
                                 }
+                                Toggle { text: "Retry failed"; enabled: !App.job; checked: App.retry; onToggled: App.retry = checked }
+                                Toggle { text: "Show log"; checked: page.showLog; onToggled: page.showLog = checked }
                             }
                         }
-                        Toggle { text: "Retry failed"; checked: App.retry; onToggled: App.retry = checked }
-                        Toggle { text: "Show log"; checked: log.visible; onToggled: log.visible = checked }
                     }
                 }
-            }
-        }
-        Label {
-            text: App.job === "scan" ? "Looking at " + App.current : App.summary
-            Layout.fillWidth: true; Layout.topMargin: 2; elide: Text.ElideMiddle
-            color: Theme.soft
-        }
-
-        Strip {
-            id: strip
-            Layout.fillWidth: true
-            Layout.preferredHeight: 40
-            Layout.topMargin: 20
-            clips: App.clips
-            share: App.share
-            colours: ({ pending: Theme.block, working: Theme.action, verified: Theme.good, replaced: Theme.good,
-                        failed: Theme.bad, attention: Theme.bad, skipped: Theme.raised, hevc: Theme.raised })
-            opacity: App.clips.length ? 1 : 0
-            Behavior on opacity { NumberAnimation { duration: Theme.slow } }
-            Accessible.role: Accessible.Graphic
-            Accessible.name: App.summary
-            MouseArea {
-                id: strips
-                property int n: -1
-                anchors.fill: parent
-                hoverEnabled: true
-                onPositionChanged: mouse => n = strip.at(mouse.x)
-                onExited: n = -1
-                onClicked: { const r = n < 0 ? -1 : App.rowOf(App.clips[n].rel); if (r >= 0) { list.currentIndex = r; list.positionViewAtIndex(r, ListView.Center) } }
-                ToolTip.visible: n >= 0 && n < App.clips.length
-                ToolTip.text: n >= 0 && n < App.clips.length ? App.clips[n].rel : ""
-            }
-        }
-
-        // ------------------------------------------------------ GPU or CPU
-        Column {
-            Layout.fillWidth: true
-            Layout.topMargin: 16
-            visible: App.waiting > 0 && App.job !== "scan" && App.job !== "convert"
-            Repeater {
-                model: [["hevc_vaapi", "GPU", "Fast, bigger files"], ["libx265", "CPU", "Slow, smallest files"]]
-                AbstractButton {
-                    id: pick
-                    required property var modelData
-                    readonly property var t: App.tests[modelData[0]]
-                    readonly property bool on: App.encoder === modelData[0]
-                    width: parent.width; height: 48
-                    enabled: !App.job && t.state !== "bad"
-                    focusPolicy: Qt.StrongFocus
-                    hoverEnabled: true
-                    Keys.onReturnPressed: click()
-                    Accessible.role: Accessible.RadioButton
-                    Accessible.name: modelData[1] + ", " + info.text
-                    Accessible.checked: on
-                    onClicked: App.encoder = modelData[0]
-                    background: Item {
-                        // Sticks out past the text, so the text keeps one left edge.
-                        Rectangle { anchors.fill: parent; anchors.leftMargin: -12; anchors.rightMargin: -12; radius: Theme.radius; color: Theme.panel; opacity: pick.hovered || pick.on ? 1 : 0; Behavior on opacity { NumberAnimation { duration: Theme.quick } } }
-                        Ring { anchors.leftMargin: -14; anchors.rightMargin: -14; anchors.topMargin: 0; anchors.bottomMargin: 0; on: pick.visualFocus }
-                    }
-                    contentItem: RowLayout {
-                        spacing: 14
-                        Rectangle {
-                            width: 18; height: 18; radius: 9; color: "transparent"
-                            border.width: pick.on ? 6 : 1.6
-                            border.color: pick.t.state === "bad" ? Theme.line : pick.on ? Theme.action : Theme.soft
-                            Behavior on border.width { NumberAnimation { duration: Theme.quick } }
-                        }
-                        Label { text: pick.modelData[1]; font.weight: Theme.bold; Layout.preferredWidth: 40 }
-                        Label {
-                            id: info
-                            Layout.fillWidth: true
-                            elide: Text.ElideRight
-                            color: pick.t.state === "bad" ? Theme.bad : Theme.soft
-                            text: pick.t.state === "bad" ? "Failed the test: " + pick.t.reason
-                                : pick.t.state === "ok" ? "Passed the test" : pick.modelData[2]
-                            HoverHandler { id: infoHover }
-                            ToolTip.visible: infoHover.hovered && info.truncated; ToolTip.text: info.text
-                        }
-                        Label { visible: pick.t.state === "ok"; text: pick.t.time; font.weight: Theme.bold; horizontalAlignment: Text.AlignRight; Layout.preferredWidth: 100 }
-                        Label { visible: pick.t.state === "ok"; text: pick.t.size; font.weight: Theme.bold; horizontalAlignment: Text.AlignRight; Layout.preferredWidth: 90 }
+                Label {
+                    width: head.inner; elide: Text.ElideMiddle
+                    text: App.job === "scan" ? "Looking at " + App.current : App.summary
+                    color: Theme.soft
+                }
+                Item { width: 1; height: 12 }
+                Strip {
+                    id: strip
+                    width: head.inner; height: 40
+                    clips: App.clips
+                    share: App.share
+                    colours: ({ pending: Theme.block, working: Theme.action, verified: Theme.good, replaced: Theme.good,
+                                failed: Theme.bad, attention: Theme.bad, skipped: Theme.faint, hevc: Theme.faint })
+                    opacity: App.clips.length ? 1 : 0
+                    Behavior on opacity { NumberAnimation { duration: Theme.slow } }
+                    Accessible.role: Accessible.Graphic
+                    Accessible.name: App.summary
+                    MouseArea {
+                        property int n: -1
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        onPositionChanged: mouse => n = strip.at(mouse.x)
+                        onExited: n = -1
+                        onClicked: { const r = n < 0 ? -1 : App.rowOf(App.clips[n].rel); if (r >= 0) { list.currentIndex = r; list.positionViewAtIndex(r, ListView.Center) } }
+                        ToolTip.visible: n >= 0 && n < App.clips.length
+                        ToolTip.text: n >= 0 && n < App.clips.length ? App.clips[n].rel : ""
                     }
                 }
-            }
-        }
-
-        Run {
-            Layout.fillWidth: true
-            Layout.topMargin: 16
-            visible: App.waiting > 0 || ["test", "convert"].includes(App.job)
-            running: App.job === "test" || App.job === "convert"
-            can: !App.job && App.waiting > 0
-            text: App.ready ? "Convert" : "Test"
-            tip: App.ready ? "" : "Tries both on short pieces of your videos"
-            onGo: App.ready ? App.convert() : App.test()
-        }
-
-        // ------------------------------------------------------ files
-        Item {
-            Layout.fillWidth: true
-            Layout.fillHeight: true
-            Layout.topMargin: 20
-            Layout.minimumHeight: 60
-
-            Column {    // stands in for the list, then hands over to it
-                anchors.fill: parent
-                clip: true
-                opacity: App.job === "scan" ? 1 : 0
-                visible: opacity > 0
-                Behavior on opacity { NumberAnimation { duration: Theme.slow } }
-                Repeater {
-                    model: 8
-                    Item {
-                        required property int index
-                        width: parent.width; height: 44
-                        Rectangle { y: 15; width: 150 + (index * 67) % 140; height: 14; radius: 4; color: Theme.panel }
-                        Rectangle { y: 15; anchors.right: parent.right; width: 70; height: 14; radius: 4; color: Theme.panel }
+                RowLayout {
+                    width: head.inner; height: 62
+                    visible: App.clips.length > 0
+                    Label {
+                        Layout.fillWidth: true
+                        text: list.count === App.clips.length ? (list.count === 1 ? "1 video" : list.count + " videos")
+                            : list.count + " of " + App.clips.length + " videos"
+                        font.weight: Theme.bold
                     }
+                    Find { id: finder; onEdited: text => App.find(text) }
                 }
+                Connections { target: App; function onChanged() { if (!App.folder || App.job === "scan") finder.end() } }
             }
-            ListView {
-                id: list
-                anchors.fill: parent
-                clip: false
-                model: App.fileRows
-                opacity: App.job === "scan" ? 0 : 1
-                visible: opacity > 0
-                Behavior on opacity { NumberAnimation { duration: Theme.slow } }
-                activeFocusOnTab: true
-                boundsBehavior: Flickable.StopAtBounds
-                bottomMargin: 24
-                ScrollBar.vertical: ScrollBar { policy: list.contentHeight > list.height ? ScrollBar.AlwaysOn : ScrollBar.AlwaysOff }
-                Keys.onReturnPressed: if (currentItem && currentItem.picture) page.compare(currentItem.rel, currentItem)
-                delegate: Item {
-                    id: row
-                    required property int index
-                    required property string rel
-                    required property string size
-                    required property string status
-                    required property string word
-                    required property string detail
-                    required property bool picture
-                    width: ListView.view.width; height: 44
-                    Accessible.role: Accessible.ListItem
-                    Accessible.name: rel + ", " + word + ", " + detail
-                    Rectangle {
-                        anchors.fill: parent; anchors.leftMargin: -12; anchors.rightMargin: -12
-                        radius: Theme.radius
-                        color: Theme.panel
-                        opacity: rowHover.hovered || (list.activeFocus && row.ListView.isCurrentItem) ? 1 : 0
-                    }
+
+            delegate: Item {
+                id: row
+                required property int index
+                required property string rel
+                required property string size
+                required property string status
+                required property string word
+                required property string detail
+                required property bool picture
+                width: ListView.view.width; height: 46
+                Accessible.role: Accessible.ListItem
+                Accessible.name: rel + ", " + word + ", " + detail
+                Card {
+                    id: card
+                    x: page.side; width: parent.width - 2 * x; height: parent.height
+                    first: row.index === 0; last: row.index === list.count - 1
+                    lit: rowHover.hovered || (list.activeFocus && row.ListView.isCurrentItem)
                     HoverHandler { id: rowHover }
                     TapHandler { onTapped: { list.currentIndex = row.index; if (row.picture) page.compare(row.rel, row) } }
                     RowLayout {
-                        anchors.fill: parent
-                        anchors.rightMargin: 14
-                        spacing: 16
+                        anchors.fill: parent; anchors.leftMargin: 18; anchors.rightMargin: 18
+                        spacing: 18
                         Label {
                             id: relName
-                            Layout.preferredWidth: row.width * 0.36; text: row.rel; elide: Text.ElideMiddle
+                            Layout.preferredWidth: card.width * 0.34; text: row.rel; elide: Text.ElideMiddle
                             HoverHandler { id: nh }
                             ToolTip.visible: nh.hovered && relName.truncated; ToolTip.text: row.rel; ToolTip.delay: 400
                         }
@@ -275,20 +210,42 @@ Item {
                     }
                 }
             }
-            Rectangle {     // rows scrolling up disappear under the header
-                y: -20; width: parent.width + 24; x: -12; height: 20; color: Theme.page
+
+            footer: Column {                     // stands in for the list while the folder is read
+                width: ListView.view.width
+                visible: App.job === "scan"
+                height: visible ? implicitHeight : 0
+                topPadding: 62
+                Repeater {
+                    model: 7
+                    Card {
+                        required property int index
+                        x: page.side; width: list.width - 2 * x; height: 46
+                        first: index === 0; last: index === 6
+                        Rectangle { x: 18; y: 16; width: 150 + (index * 67) % 140; height: 14; radius: 4; color: Theme.raised }
+                        Rectangle { y: 16; anchors.right: parent.right; anchors.rightMargin: 18; width: 70; height: 14; radius: 4; color: Theme.raised }
+                    }
+                }
             }
-            Rule { anchors.bottom: parent.bottom; x: -12; width: parent.width + 10 }
         }
+        Edge { foot: dock.room }
+    }
+
+    // ---------------------------------------------------------- GPU or CPU, and go
+    Dock {
+        id: dock
+        behind: body
+        side: page.side
+        readonly property bool working: App.job === "test" || App.job === "convert"
+        visible: App.folder && (working || page.showLog || App.waiting > 0 && App.job !== "scan")
 
         ScrollView {
             id: log
-            visible: false
-            Layout.fillWidth: true
-            Layout.preferredHeight: 130
-            background: Rectangle { color: Theme.panel; radius: Theme.radius }
+            visible: page.showLog
+            width: parent.width; height: visible ? 150 : 0
+            background: Rectangle { color: Theme.well; radius: Theme.radius }
             TextArea {
-                id: lines
+                id: lines2
                 readOnly: true
                 color: Theme.text
                 font.family: "monospace"; font.pixelSize: 13
@@ -301,9 +258,79 @@ Item {
             Connections {
                 target: App
                 function onLogged(text) {
-                    if (lines.length > 200000) lines.clear()
-                    lines.append(text)
+                    if (lines2.length > 200000) lines2.clear()
+                    lines2.append(text)
                 }
+            }
+        }
+        Item {
+            y: log.visible ? log.height + 10 : 0
+            width: parent.width; height: visible ? 50 : 0
+            visible: dock.working || App.waiting > 0 && App.job !== "scan"
+            Row {
+                id: picks
+                readonly property real each: (parent.width - run.idle - 2 * spacing) / 2
+                spacing: Theme.gap
+                height: parent.height
+                visible: App.job !== "convert" && App.job !== "test"
+                Repeater {
+                    model: [["hevc_vaapi", "GPU", "Fast, bigger files"], ["libx265", "CPU", "Slow, smallest files"]]
+                    AbstractButton {
+                        id: pick
+                        required property var modelData
+                        readonly property var t: App.tests[modelData[0]]
+                        readonly property bool on: App.encoder === modelData[0]
+                        width: picks.each; height: picks.height
+                        enabled: !App.job && t.state !== "bad"
+                        focusPolicy: Qt.StrongFocus
+                        hoverEnabled: true
+                        leftPadding: 14; rightPadding: 12; topPadding: 0; bottomPadding: 0
+                        Keys.onReturnPressed: click()
+                        Accessible.role: Accessible.RadioButton
+                        Accessible.name: modelData[1] + ", " + info.text
+                        Accessible.checked: on
+                        onClicked: App.encoder = modelData[0]
+                        background: Rectangle {
+                            radius: 12
+                            color: pick.on ? Theme.lift : pick.hovered ? Theme.well : "transparent"
+                            Behavior on color { ColorAnimation { duration: Theme.quick } }
+                            Ring { radius: 15; on: pick.visualFocus }
+                        }
+                        contentItem: RowLayout {
+                            spacing: 12
+                            Rectangle {
+                                width: 18; height: 18; radius: 9; color: "transparent"
+                                border.width: pick.on ? 6 : 1.6
+                                border.color: pick.t.state === "bad" ? Theme.line : pick.on ? (Theme.dark ? Theme.action : Theme.ring) : Theme.soft
+                                Behavior on border.width { NumberAnimation { duration: Theme.quick } }
+                            }
+                            Column {
+                                Layout.fillWidth: true
+                                Label { text: pick.modelData[1]; font.weight: Theme.bold }
+                                Label {
+                                    id: info
+                                    width: parent.width; elide: Text.ElideRight
+                                    font.pixelSize: Theme.small
+                                    color: pick.t.state === "bad" ? Theme.bad : Theme.soft
+                                    text: pick.t.state === "bad" ? "Failed the test: " + pick.t.reason
+                                        : pick.t.state === "ok" ? pick.t.time + ", about " + pick.t.size : pick.modelData[2]
+                                    HoverHandler { id: infoHover }
+                                    ToolTip.visible: infoHover.hovered && info.truncated; ToolTip.text: info.text
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Run {
+                id: run
+                anchors.fill: parent
+                end: true
+                running: dock.working
+                can: !App.job && App.waiting > 0
+                text: App.ready ? "Convert" : "Test"
+                tip: App.ready ? "" : "Tries both on short pieces of your videos"
+                onGo: App.ready ? App.convert() : App.test()
             }
         }
     }

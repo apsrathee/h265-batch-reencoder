@@ -2,6 +2,29 @@
 
 All notable changes to this script are documented here.
 
+## [6.2] — New look
+
+### Added
+- Settings (`Ctrl+,`): light, dark or system appearance, frosted glass on or off,
+  animations on or off. All of it is remembered.
+- Links to the GitHub page, the changelog and the issue form.
+- A back button in the bar. `Alt+Left` and the back button of a mouse work too.
+- The name and mark in the bar, and the name on the start screen, drawn by the lines.
+- The last three folders on the start screen.
+
+### Changed
+- The bar, the next step, menus and dialogs are panes of frosted glass, and the page
+  scrolls under them. Lists lie on a sheet of their own colour.
+- The lines on the start screen are drawn by the graphics card. The window itself has
+  a quarter of the work per frame, and none at all when nothing moves.
+- Without a graphics card Qt can use, the panes are solid.
+- The window needs Qt 6.7 or newer.
+
+### Fixed
+- File names showed cut in half behind the Test button while scrolling.
+
+Converting, checking and rescuing work exactly as in 6.1.
+
 ## [6.1] — Rescue
 
 ### Added
